@@ -387,12 +387,9 @@ dependencies = [
  "http-body-util",
  "mime",
  "pin-project-lite",
- "serde_core",
- "serde_json",
  "tower-layer",
  "tower-service",
  "tracing",
- "typed-json",
 ]
 
 [[package]]
@@ -3093,7 +3090,6 @@ dependencies = [
  "lazy_static",
  "memchr",
  "parking_lot",
- "protobuf",
  "thiserror 2.0.21",
 ]
 
@@ -3118,26 +3114,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
-]
-
-[[package]]
-name = "protobuf"
-version = "3.7.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d65a1d4ddae7d8b5de68153b48f6aa3bba8cb002b243dbdbc55a5afbc98f99f4"
-dependencies = [
- "once_cell",
- "protobuf-support",
- "thiserror 1.0.69",
-]
-
-[[package]]
-name = "protobuf-support"
-version = "3.7.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3e36c2f31e0a47f9280fb347ef5e461ffcd2c52dd520d8e216b52f93b0b0d7d6"
-dependencies = [
- "thiserror 1.0.69",
 ]
 
 [[package]]
@@ -3384,6 +3360,58 @@ name = "regex-syntax"
 version = "0.8.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
+
+[[package]]
+name = "{{project-name}}"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "askama",
+ "axum",
+ "axum-extra",
+ "base64 0.23.1",
+ "bytes",
+ "clap",
+ "cookie",
+ "derive_more",
+ "dotenvy",
+ "hex",
+ "http",
+ "http-body-util",
+ "insta",
+ "ipnet",
+ "jiff",
+ "num_cpus",
+ "oauth2",
+ "parking_lot",
+ "prometheus",
+ "rand 0.10.3",
+ "regex",
+ "reqwest 0.13.4",
+ "secrecy",
+ "sentry",
+ "sentry-tracing",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "subtle",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tikv-jemallocator",
+ "toasty",
+ "toasty-cli",
+ "toasty-core",
+ "tokio",
+ "tower",
+ "tower-http 0.7.0",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "urlencoding",
+ "utoipa",
+ "utoipa-swagger-ui",
+ "uuid",
+]
 
 [[package]]
 name = "reqwest"
@@ -4114,58 +4142,6 @@ name = "smallvec"
 version = "1.16.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5b3dc8af474f516a851ff4bd12db780f948b9250ad37211e4eec0bccea54e01b"
-
-[[package]]
-name = "{{project-name}}"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "askama",
- "axum",
- "axum-extra",
- "base64 0.23.1",
- "bytes",
- "clap",
- "cookie",
- "derive_more",
- "dotenvy",
- "hex",
- "http",
- "http-body-util",
- "insta",
- "ipnet",
- "jiff",
- "num_cpus",
- "oauth2",
- "parking_lot",
- "prometheus",
- "rand 0.10.3",
- "regex",
- "reqwest 0.13.4",
- "secrecy",
- "sentry",
- "sentry-tracing",
- "serde",
- "serde_json",
- "sha2 0.11.1",
- "subtle",
- "tempfile",
- "thiserror 2.0.21",
- "tikv-jemallocator",
- "toasty",
- "toasty-cli",
- "toasty-core",
- "tokio",
- "tower",
- "tower-http 0.7.0",
- "tracing",
- "tracing-subscriber",
- "url",
- "urlencoding",
- "utoipa",
- "utoipa-swagger-ui",
- "uuid",
-]
 
 [[package]]
 name = "socket2"
@@ -5246,16 +5222,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "86a801b3cea342a06d468c8710662aa29e5e05e4f5c0d62f00bbb7f2ad7941c2"
 dependencies = [
  "rand 0.10.3",
-]
-
-[[package]]
-name = "typed-json"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6024a8d0025400b3f6b189366e9aa92012cf9c4fe1cd2620848dd61425c49eed"
-dependencies = [
- "serde",
- "serde_json",
 ]
 
 [[package]]
