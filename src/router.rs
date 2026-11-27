@@ -4,7 +4,7 @@ use axum::http::request::Parts;
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, patch, post};
 use axum::Router;
-use http::{HeaderValue, Method, StatusCode};
+use http::{Method, StatusCode};
 use serde::Serialize;
 use tower_http::services::ServeDir;
 use utoipa::OpenApi;
@@ -439,19 +439,7 @@ impl<T: Template> IntoResponse for HtmlTemplate<T> {
 }
 
 fn template_render_error(description: &str, err: askama::Error) -> Response {
-    let mut response = (
-        StatusCode::INTERNAL_SERVER_ERROR,
-        format!("Failed to render {}: {}", description, err),
-    )
-        .into_response();
-
-    if crate::util::errors::is_hx_request() {
-        response
-            .headers_mut()
-            .insert("HX-Reswap", HeaderValue::from_static("none"));
-    }
-
-    response
+    crate::util::errors::internal_error(format!("Failed to render {description}: {err}")).response()
 }
 
 #[cfg(test)]

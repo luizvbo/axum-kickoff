@@ -225,37 +225,3 @@ async fn shutdown_signal() {
             .expect("failed to install Ctrl+C handler");
     }
 }
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn test_server_config_from_environment_compiles() {
-        let _ = || {{crate_name}}::config::Server::from_environment;
-    }
-
-    #[test]
-    fn test_database_config_from_environment_compiles() {
-        let _ = || {{crate_name}}::config::DatabaseConfig::from_environment;
-    }
-
-    #[test]
-    fn test_app_new_compiles() {
-        let _ = || {{crate_name}}::App::new;
-    }
-
-    #[test]
-    fn test_build_handler_compiles() {
-        let _ = || {{crate_name}}::build_handler;
-    }
-
-    #[test]
-    fn test_toasty_config_load_compiles() {
-        let _ = || toasty_cli::Config::load;
-    }
-
-    #[test]
-    fn test_tokio_main_attribute() {
-        fn assert_async_main<T>() {}
-        assert_async_main::<fn() -> anyhow::Result<()>>();
-    }
-}

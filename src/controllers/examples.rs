@@ -156,7 +156,7 @@ pub async fn counter_increment(
 
     let template = CounterPartialTemplate {
         ctx,
-        count: count + 1,
+        count: count.saturating_add(1),
     };
     HtmlTemplate::new(template)
 }
@@ -173,7 +173,7 @@ pub async fn counter_decrement(
 
     let template = CounterPartialTemplate {
         ctx,
-        count: count - 1,
+        count: count.saturating_sub(1),
     };
     HtmlTemplate::new(template)
 }
