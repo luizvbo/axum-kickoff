@@ -32,23 +32,19 @@ impl DatabaseConfig {
     pub fn from_environment() -> Result<Self> {
         // `TEST_DATABASE_URL` is honored only in the test environment — a
         // production boot must never silently bind the test database.
-        let test_url = match super::base::Base::from_environment()?.env {
+        let app_env = super::base::Base::from_environment()?.env;
+        let test_url = match app_env {
             crate::Env::Test => env::var("TEST_DATABASE_URL")?,
             _ => None,
         };
 
-        let url = env::var("DATABASE_URL")?
-            .or(test_url)
-            .unwrap_or_else(|| DEFAULT_DATABASE_URL.to_string());
-
-        Ok(Self {
-            url: SecretString::from(url),
-        })
-    }
-
-    #[cfg(test)]
-    pub fn test_config() -> Result<Self> {
-        let url = env::var("TEST_DATABASE_URL")?.unwrap_or_else(|| "sqlite::memory:".to_string());
+        let url = match env::var("DATABASE_URL")?.or(test_url) {
+            Some(url) => url,
+            None if app_env == crate::Env::Production => {
+                anyhow::bail!("DATABASE_URL must be set when APP_ENV=production")
+            }
+            None => DEFAULT_DATABASE_URL.to_string(),
+        };
 
         Ok(Self {
             url: SecretString::from(url),
@@ -74,7 +70,7 @@ impl DatabaseConfig {
             "postgresql" | "postgres" => {
                 if !query.contains_key("application_name") {
                     let application_name = env::var("DATABASE_APPLICATION_NAME")?
-                        .unwrap_or_else(|| "{{crate_name}}".to_string());
+                        .unwrap_or_else(|| env!("CARGO_PKG_NAME").to_string());
                     query.insert("application_name".to_string(), application_name);
                 }
 
@@ -90,8 +86,6 @@ impl DatabaseConfig {
                 if !query.contains_key("sslmode") {
                     if let Some(sslmode) = env::var("DATABASE_SSLMODE")? {
                         query.insert("sslmode".to_string(), sslmode);
-                    } else if env::var("HEROKU")?.is_some() {
-                        query.insert("sslmode".to_string(), "require".to_string());
                     }
                 }
             }
@@ -215,8 +209,7 @@ mod tests {
         let original_app_env = std::env::var("APP_ENV").ok();
         std::env::remove_var("DATABASE_URL");
         std::env::set_var("TEST_DATABASE_URL", "sqlite::memory:");
-        // APP_ENV unset resolves to production — the fallback must not apply.
-        std::env::remove_var("APP_ENV");
+        std::env::set_var("APP_ENV", "development");
 
         let config = DatabaseConfig::from_environment().expect("Failed to create Database config");
         assert_eq!(config.url.expose_secret(), DEFAULT_DATABASE_URL);
@@ -272,9 +265,10 @@ mod tests {
         let _guard = ENV_LOCK.lock();
         let original_db = std::env::var("DATABASE_URL").ok();
         let original_test = std::env::var("TEST_DATABASE_URL").ok();
-        // Ensure neither DATABASE_URL nor TEST_DATABASE_URL is set
+        let original_app_env = std::env::var("APP_ENV").ok();
         std::env::remove_var("DATABASE_URL");
         std::env::remove_var("TEST_DATABASE_URL");
+        std::env::set_var("APP_ENV", "development");
 
         let config = DatabaseConfig::from_environment().expect("Failed to create Database config");
         assert_eq!(config.url.expose_secret(), DEFAULT_DATABASE_URL);
@@ -289,6 +283,44 @@ mod tests {
             std::env::set_var("TEST_DATABASE_URL", val);
         } else {
             std::env::remove_var("TEST_DATABASE_URL");
+        }
+        if let Some(val) = original_app_env {
+            std::env::set_var("APP_ENV", val);
+        } else {
+            std::env::remove_var("APP_ENV");
+        }
+    }
+
+    #[test]
+    fn test_from_environment_requires_database_url_in_production() {
+        let _guard = ENV_LOCK.lock();
+        let original_db = std::env::var("DATABASE_URL").ok();
+        let original_test = std::env::var("TEST_DATABASE_URL").ok();
+        let original_app_env = std::env::var("APP_ENV").ok();
+        std::env::remove_var("DATABASE_URL");
+        std::env::set_var("TEST_DATABASE_URL", "sqlite::memory:");
+        std::env::remove_var("APP_ENV");
+
+        let err = DatabaseConfig::from_environment()
+            .err()
+            .expect("production must require DATABASE_URL");
+        assert!(err.to_string().contains("DATABASE_URL must be set"));
+
+        // Restore original values
+        if let Some(val) = original_db {
+            std::env::set_var("DATABASE_URL", val);
+        } else {
+            std::env::remove_var("DATABASE_URL");
+        }
+        if let Some(val) = original_test {
+            std::env::set_var("TEST_DATABASE_URL", val);
+        } else {
+            std::env::remove_var("TEST_DATABASE_URL");
+        }
+        if let Some(val) = original_app_env {
+            std::env::set_var("APP_ENV", val);
+        } else {
+            std::env::remove_var("APP_ENV");
         }
     }
 
@@ -331,39 +363,5 @@ mod tests {
         let description = config.describe();
         assert!(!description.contains("s3cret"));
         assert!(!description.contains("db.example.com"));
-    }
-
-    #[test]
-    fn test_test_config_with_env() {
-        let _guard = ENV_LOCK.lock();
-        let original = std::env::var("TEST_DATABASE_URL").ok();
-        std::env::set_var("TEST_DATABASE_URL", "sqlite::memory:");
-
-        let config = DatabaseConfig::test_config().expect("Failed to create test Database config");
-        assert_eq!(config.url.expose_secret(), "sqlite::memory:");
-
-        // Restore original value
-        if let Some(val) = original {
-            std::env::set_var("TEST_DATABASE_URL", val);
-        } else {
-            std::env::remove_var("TEST_DATABASE_URL");
-        }
-    }
-
-    #[test]
-    fn test_test_config_default() {
-        let _guard = ENV_LOCK.lock();
-        let original = std::env::var("TEST_DATABASE_URL").ok();
-        std::env::remove_var("TEST_DATABASE_URL");
-
-        let config = DatabaseConfig::test_config().expect("Failed to create test Database config");
-        assert_eq!(config.url.expose_secret(), "sqlite::memory:");
-
-        // Restore original value
-        if let Some(val) = original {
-            std::env::set_var("TEST_DATABASE_URL", val);
-        } else {
-            std::env::remove_var("TEST_DATABASE_URL");
-        }
     }
 }

@@ -136,10 +136,18 @@ jobs:
         run: cargo fmt --check --all
         working-directory: ${{ runner.temp }}/render/${{ matrix.project }}
 
-      # SQLite stays compiled in for every render, so the in-memory test
-      # suite runs without services on both legs.
+      # SQLite stays compiled in for every render, so the test suite runs
+      # without services on the other legs. The `pg` leg runs the same suite
+      # against the PostgreSQL service, so the backend-specific SQL (rate
+      # limiter upsert, job leasing, `SKIP LOCKED`) is exercised in CI. The
+      # variable must stay unset — not empty — elsewhere: `test_db.rs` keys
+      # off its presence.
       - name: Test
-        run: cargo nextest run --retries 2
+        run: |
+          if [ "${{ matrix.pg }}" = "true" ]; then
+            export TEST_DATABASE_URL="postgresql://postgres:postgres@localhost:5432/postgres"
+          fi
+          cargo nextest run --retries 2
         working-directory: ${{ runner.temp }}/render/${{ matrix.project }}
 
       # The only leg with the postgres driver compiled in — actually run the

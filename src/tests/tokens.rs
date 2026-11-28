@@ -37,7 +37,9 @@ async fn create_token_returns_201() {
         .post_with_headers::<Value>(
             "/api/v1/tokens",
             &json!({
-                "name": "my-api-token"
+                "name": "my-api-token",
+                "resource_scopes": ["*"],
+                "action_scopes": ["admin"]
             }),
             headers,
         )
@@ -191,15 +193,11 @@ async fn revoke_token_returns_204() {
 
     response.assert_status(StatusCode::NO_CONTENT);
 
-    // Verify the token is revoked in the list
+    // Revoked tokens are filtered out of the listing
     let response = cookie_user.get::<Value>("/api/v1/tokens").await;
     let body = response.into_json::<Value>().await;
     let data = body["data"].as_array().expect("data should be an array");
-    let revoked_token = data
-        .iter()
-        .find(|t| t["id"] == token.id)
-        .expect("Token should still be in list");
-    assert_eq!(revoked_token["revoked"], true);
+    assert!(data.iter().all(|t| t["id"] != token.id));
 }
 
 #[tokio::test]
@@ -298,8 +296,10 @@ async fn create_token_without_csrf_returns_error() {
     assert_ne!(response.status(), StatusCode::CREATED);
 }
 
+/// Token management is cookie-only: an API token must never be able to
+/// list, mint, or revoke other tokens — even with matching scopes.
 #[tokio::test]
-async fn token_auth_can_list_tokens_without_csrf() {
+async fn token_auth_cannot_list_tokens() {
     let app = TestApp::new().await;
     let mut db = app.db().db_clone();
 
@@ -320,16 +320,12 @@ async fn token_auth_can_list_tokens_without_csrf() {
 
     let response = token_user.get::<Value>("/api/v1/tokens").await;
 
-    response.assert_status(StatusCode::OK);
-
-    let body = response.into_json::<Value>().await;
-    let data = body["data"].as_array().expect("data should be an array");
-    assert_eq!(data.len(), 1);
-    assert_eq!(data[0]["name"], "read-token");
+    response.assert_status(StatusCode::FORBIDDEN);
 }
 
 /// The `Authorization` scheme is case-insensitive (RFC 6750): clients sending
 /// `bearer <token>` must authenticate the same as `Bearer <token>`.
+/// Exercises a scoped write endpoint so token validation actually runs.
 #[tokio::test]
 async fn token_auth_accepts_lowercase_bearer_scheme() {
     let app = TestApp::new().await;
@@ -342,21 +338,27 @@ async fn token_auth_accepts_lowercase_bearer_scheme() {
         .expect("Failed to create user");
 
     let (_api_token, plain_token) = app
-        .token_builder(user.id, "read-token")
-        .action_scopes(vec![ActionScope::Read])
+        .token_builder(user.id, "write-token")
+        .action_scopes(vec![ActionScope::Create])
         .build(&mut db)
         .await
         .expect("Failed to create token");
 
     let anon = crate::tests::AnonymousUser::new(app);
-    let mut request = anon.request_builder(http::Method::GET, "/api/v1/tokens");
+    let mut request = anon.request_builder(http::Method::POST, "/api/v1/posts");
     request.headers_mut().insert(
         http::header::AUTHORIZATION,
         format!("bearer {plain_token}").parse().unwrap(),
     );
+    request.headers_mut().insert(
+        http::header::CONTENT_TYPE,
+        "application/json".parse().unwrap(),
+    );
+    *request.body_mut() =
+        axum::body::Body::from(serde_json::json!({"title": "t", "content": "c"}).to_string());
 
     let response = anon.run::<Value>(request).await;
-    response.assert_status(StatusCode::OK);
+    response.assert_status(StatusCode::CREATED);
 }
 
 #[tokio::test]
@@ -442,4 +444,93 @@ async fn token_auth_for_inactive_user_is_forbidden() {
     let response = token_user.get::<Value>("/api/v1/tokens").await;
 
     response.assert_status(StatusCode::FORBIDDEN);
+}
+
+/// Token creation is capped at 500 active tokens per user, like crates.io —
+/// token rows cannot accumulate without bound.
+#[tokio::test]
+async fn create_token_enforces_per_user_cap() {
+    let (cookie_user, csrf_token, user_id) = setup_auth_user().await;
+    let mut db = cookie_user.app().db().db_clone();
+
+    for i in 0..500 {
+        cookie_user
+            .app()
+            .token_builder(user_id, &format!("cap-token-{i}"))
+            .build(&mut db)
+            .await
+            .expect("Failed to create token");
+    }
+
+    let headers = cookie_user.headers_with_csrf(&csrf_token);
+    let response = cookie_user
+        .post_with_headers::<Value>(
+            "/api/v1/tokens",
+            &json!({
+                "name": "one-too-many",
+                "resource_scopes": ["*"],
+                "action_scopes": ["admin"]
+            }),
+            headers,
+        )
+        .await;
+
+    response.assert_status(StatusCode::BAD_REQUEST);
+}
+
+/// `list_tokens` hides revoked tokens entirely and expired tokens once the
+/// 30-day grace window passes; recently expired tokens still show.
+#[tokio::test]
+async fn list_tokens_hides_revoked_and_old_expired_tokens() {
+    let (cookie_user, _csrf_token, user_id) = setup_auth_user().await;
+    let mut db = cookie_user.app().db().db_clone();
+
+    cookie_user
+        .app()
+        .token_builder(user_id, "active")
+        .build(&mut db)
+        .await
+        .unwrap();
+    cookie_user
+        .app()
+        .token_builder(user_id, "revoked")
+        .revoked(true)
+        .build(&mut db)
+        .await
+        .unwrap();
+    let yesterday = jiff::Timestamp::now()
+        .checked_sub(SignedDuration::from_hours(24))
+        .unwrap();
+    cookie_user
+        .app()
+        .token_builder(user_id, "expired-recent")
+        .expired_at(yesterday)
+        .build(&mut db)
+        .await
+        .unwrap();
+    let old = jiff::Timestamp::now()
+        .checked_sub(SignedDuration::from_hours(31 * 24))
+        .unwrap();
+    cookie_user
+        .app()
+        .token_builder(user_id, "expired-old")
+        .expired_at(old)
+        .build(&mut db)
+        .await
+        .unwrap();
+
+    let response = cookie_user.get::<Value>("/api/v1/tokens").await;
+    response.assert_status(StatusCode::OK);
+
+    let body = response.into_json::<Value>().await;
+    let names: Vec<&str> = body["data"]
+        .as_array()
+        .expect("data should be an array")
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(names.contains(&"active"));
+    assert!(names.contains(&"expired-recent"));
+    assert!(!names.contains(&"revoked"));
+    assert!(!names.contains(&"expired-old"));
 }

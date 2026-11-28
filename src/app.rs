@@ -79,16 +79,6 @@ impl App {
         &self.database
     }
 
-    /// Get a database handle for read operations.
-    pub fn db_read(&self) -> Database {
-        self.database.clone()
-    }
-
-    /// Get a database handle for write operations.
-    pub fn db_write(&self) -> Database {
-        self.database.clone()
-    }
-
     /// Enqueue a background job in the default queue.
     pub async fn enqueue_job<J: Job + serde::Serialize>(&self, job: J) -> anyhow::Result<()> {
         self.enqueue_job_on_queue("default", job, 0).await

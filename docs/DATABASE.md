@@ -178,6 +178,15 @@ just migration-reset
 just migration-inspect
 ```
 
+Two ways to apply migrations, both via the app binary:
+
+- `cargo run --bin {{project-name}} -- migrate` (no arguments) applies the
+  migrations **embedded in the binary** — use this in deployment, where
+  `migrations/` may not be on disk.
+- `migrate migration <subcommand>` (what the `just migration-*` recipes call)
+  is the dev-time Toasty CLI — generate/apply/reset operate on the on-disk
+  `migrations/` directory.
+
 ### Migration Files
 
 Generated migrations are stored in the `migrations/` directory with sequential naming:
@@ -540,6 +549,11 @@ Toasty is a relatively new ORM with some limitations compared to more mature ORM
 - Automatic migrations may not handle all schema changes
 - Complex refactoring (renaming tables, changing column types) may require manual intervention
 - Rollback support is limited
+- SQLite does **not** enforce `FOREIGN KEY` / `REFERENCES` constraints. Toasty's
+  pool offers no per-connection hook to set `PRAGMA foreign_keys` (see
+  `src/db.rs`), and Toasty-generated migrations emit no FK clauses anyway.
+  Hand-written SQLite migrations that add them get no enforcement —
+  PostgreSQL enforces them normally.
 
 ### Query Builder Limitations
 

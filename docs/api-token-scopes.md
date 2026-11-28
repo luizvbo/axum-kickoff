@@ -21,6 +21,10 @@ Action scopes define what actions a token can perform:
 | `delete` | Can remove resources | DELETE requests |
 | `admin` | Full administrative access | All actions, including administrative operations |
 
+> **Note**: `admin` also satisfies endpoints that declare **no** required
+> action scope — it is treated as universal access. This deliberately differs
+> from crates.io, which rejects *every* scoped token on scopeless endpoints.
+
 ### Usage Example
 
 ```rust
@@ -86,7 +90,10 @@ let check = AuthCheck::default()
 
 ## Creating Scoped Tokens
 
-When creating an API token, you can specify scopes:
+Both `resource_scopes` and `action_scopes` are **required** when creating a
+token through the API (`["*"]` grants all resources). At the model layer
+scopes remain optional so that tokens created before this requirement keep
+working:
 
 ```rust
 use crate::models::token::{ApiToken, ActionScope, ResourceScope};

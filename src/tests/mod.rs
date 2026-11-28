@@ -39,6 +39,7 @@ pub mod auth;
 pub mod block_traffic;
 pub mod builders;
 pub mod error_responses;
+pub mod examples;
 {% if metrics %}#[cfg(feature = "metrics")]
 pub mod metrics;
 {% endif %}pub mod middleware;
