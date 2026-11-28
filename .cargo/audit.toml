@@ -14,4 +14,14 @@ ignore = [
     # unmaintained-crate advisory has no security impact on the built
     # binary. Revisit when askama drops the dependency.
     "RUSTSEC-2026-0374",
+    # chrono is unmaintained, not vulnerable; it arrives only transitively
+    # via oauth2 5.0.0 (latest release, no chrono-free version). The app
+    # itself uses jiff. Revisit if oauth2 moves off chrono.
+    "RUSTSEC-2026-0543",
+    # bundled-SQLite page-cache CVE: the attack vector is a local crafted
+    # db+wal file pair, and the app only opens server-controlled database
+    # files. No upgrade path — toasty =0.11.0 (latest) pins rusqlite ^0.40,
+    # capping libsqlite3-sys at ^0.38.2 below the fixed 0.39.0. Revisit
+    # when toasty moves to rusqlite >= 0.41.
+    "RUSTSEC-2026-0459",
 ]
