@@ -1,5 +1,7 @@
 # Quickwit Integration
 
+**Proposal only: this integration is not implemented or required by the generated project. It is a deployment/design guide for operators who choose to adopt Quickwit.**
+
 ## Overview
 
 Quickwit is a cloud-native search and analytics engine designed for log analytics and observability. It provides powerful search capabilities, efficient storage, and can ingest logs from various sources.

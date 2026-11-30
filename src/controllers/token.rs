@@ -300,7 +300,7 @@ const EXPIRED_TOKEN_LIST_GRACE: jiff::SignedDuration = jiff::SignedDuration::fro
         ListTokensParams
     ),
     responses(
-        (status = 200, description = "Paginated list of tokens", body = ApiResponse<ListTokensResponse>),
+        (status = 200, description = "Paginated list of tokens", body = ListTokensResponse),
         (status = 401, description = "Unauthorized")
     ),
     tag = "Tokens",

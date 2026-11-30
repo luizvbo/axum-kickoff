@@ -30,7 +30,7 @@ Create a handler function in `src/controllers/your_controller.rs` (or add to an 
 use axum::extract::State;
 use crate::app::AppState;
 use crate::util::errors::AppResult;
-use crate::templates::HtmlTemplate;
+use crate::router::HtmlTemplate;
 
 pub async fn about_page(
     State(state): State<AppState>,

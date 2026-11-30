@@ -1,5 +1,7 @@
 # Upgrading Rate Limiting to Redis
 
+**Proposal only: Redis rate limiting is not implemented by the generated project. PostgreSQL-backed rate limiting is the shipped implementation.**
+
 ## Overview
 
 The current rate limiting implementation uses PostgreSQL for persistence and is already shared by application instances. Redis can still be useful for very high-throughput systems that need lower-latency rate limit checks or a dedicated distributed cache.

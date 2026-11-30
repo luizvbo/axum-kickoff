@@ -73,7 +73,7 @@ pub struct ListPostsResponse {
         ListPostsParams
     ),
     responses(
-        (status = 200, description = "Paginated list of posts", body = ApiResponse<ListPostsResponse>)
+        (status = 200, description = "Paginated list of posts", body = ListPostsResponse)
     ),
     tag = "Posts"
 )]

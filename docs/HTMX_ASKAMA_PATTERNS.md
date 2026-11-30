@@ -62,10 +62,10 @@ Full-page templates render complete HTML documents. Use these for initial page l
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>{{ title }}</title>
     <link rel="stylesheet" href="/static/css/style.css">
-    <script src="https://unpkg.com/htmx.org@1.9.10"></script>
-    <meta name="htmx-config" content='{"csrfToken": "{{ csrf_token }}"}'>
+    <script src="/static/vendor/htmx.min.js"></script>
+    <meta name="htmx-config" content='{"includeIndicatorStyles":false,"allowEval":false,"allowScriptTags":false}'>
 </head>
-<body>
+<body hx-headers='{"X-CSRF-Token": "{{ csrf_token }}"}'>
     <nav>
         <!-- Navigation -->
     </nav>

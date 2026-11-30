@@ -6,7 +6,7 @@ This guide covers development workflow, coding standards, and contribution guide
 
 ### Prerequisites
 
-- Rust 1.70 or later
+- Current stable Rust (see `rust-toolchain.toml` for the pinned version)
 - Git
 - PostgreSQL running locally or reachable over the network
 

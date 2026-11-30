@@ -131,7 +131,7 @@ use crate::app::AppState;
 use crate::middleware::auth::CurrentUser;
 use crate::models::Post;
 use crate::util::errors::{db_error, AppResult};
-use crate::templates::HtmlTemplate;
+use crate::router::HtmlTemplate;
 
 #[derive(Deserialize)]
 pub struct CreatePostForm {
