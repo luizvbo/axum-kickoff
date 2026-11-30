@@ -227,6 +227,22 @@ async fn list_posts_returns_all_posts() {
 }
 
 #[tokio::test]
+async fn list_posts_clamps_extreme_pagination_inputs() {
+    let app = TestApp::new().await;
+    let anon = crate::tests::AnonymousUser::new(app);
+
+    let response = anon
+        .get::<Value>("/api/v1/posts?page=4294967295&per_page=4294967295")
+        .await;
+
+    response.assert_status(StatusCode::OK);
+
+    let body = response.into_json::<Value>().await;
+    assert_eq!(body["page"], 100_000);
+    assert_eq!(body["per_page"], 100);
+}
+
+#[tokio::test]
 async fn show_post_returns_post_details() {
     let (cookie_user, _csrf_token, user_id) = setup_auth_user().await;
 

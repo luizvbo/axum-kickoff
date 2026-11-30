@@ -1,416 +1,191 @@
 # Add an HTMX Form
 
-This guide shows you how to add an HTMX form with CSRF protection, validation, and partial page updates.
+This guide shows the form pattern implemented by the generated project. The working example is the contact form:
 
-## Overview
+- handlers and validation: `src/controllers/examples.rs`
+- full-page template: `templates/examples/contact.html`
+- success/error partials: `templates/examples/contact_success.html` and `templates/examples/contact_errors.html`
+- route registration: `src/router.rs`
 
-HTMX forms allow you to submit forms and update parts of the page without full page reloads. This guide covers:
+Copy that implementation and rename it for your feature. Do not create a second CSRF middleware or token extractor — the project already provides `PageContext`, `HtmlTemplate`, and the `csrf_protect` route layer.
 
-- Adding CSRF protection
-- Creating a form with HTMX attributes
-- Handling form submission on the server
-- Rendering validation errors
-- Returning partial HTML updates
+## 1. Define typed form input and validation
 
-## Step 1: Add CSRF Protection
-
-First, ensure CSRF middleware is set up. Create a CSRF token generator in `src/middleware/csrf.rs`:
+Use `serde::Deserialize` and axum's `Form` extractor. Keep validation on the form type so handlers and tests exercise the same logic:
 
 ```rust
-use axum::{
-    extract::{FromRef, FromRequestParts, State},
-    http::request::Parts,
-};
-use crate::app::AppState;
+use serde::Deserialize;
 
-pub struct CsrfToken(pub String);
+#[derive(Debug, Deserialize)]
+pub struct ContactForm {
+    pub name: String,
+    pub email: String,
+    pub message: String,
+}
 
-#[async_trait]
-impl<S> FromRequestParts<S> for CsrfToken
-where
-    S: Send + Sync,
-    AppState: FromRef<S>,
-{
-    type Rejection = std::convert::Infallible;
+impl ContactForm {
+    fn validate(&self) -> Vec<String> {
+        let mut errors = Vec::new();
 
-    async fn from_request_parts(
-        parts: &mut Parts,
-        state: &S,
-    ) -> Result<Self, Self::Rejection> {
-        let state = AppState::from_ref(state);
+        if self.name.trim().is_empty() {
+            errors.push("Name is required".to_string());
+        }
+        if !self.email.contains('@') {
+            errors.push("Email must be valid".to_string());
+        }
+        if self.message.trim().len() < 10 {
+            errors.push("Message must be at least 10 characters".to_string());
+        }
 
-        // Generate or retrieve CSRF token from session
-        // For now, generate a simple token
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static COUNTER: AtomicU64 = AtomicU64::new(1);
-        let token = format!("csrf_{}", COUNTER.fetch_add(1, Ordering::SeqCst));
-
-        Ok(CsrfToken(token))
+        errors
     }
 }
 ```
 
-## Step 2: Create the Form Template
+Malformed or missing fields are rejected by the `Form` extractor instead of being silently defaulted.
 
-Create a form template with HTMX attributes in `templates/create_post.html`:
+## 2. Render the full page
+
+Templates receive `PageContext`, which contains the CSRF token, CSP nonce, authentication state, and other shared page data. Define the Askama struct beside the controller that uses it:
+
+```rust
+use askama::Template;
+use axum::response::IntoResponse;
+use crate::router::{HtmlTemplate, PageContext};
+
+#[derive(Template)]
+#[template(path = "examples/contact.html")]
+struct ContactPageTemplate {
+    ctx: PageContext,
+}
+
+pub async fn contact_page(ctx: PageContext) -> impl IntoResponse {
+    HtmlTemplate::new(ContactPageTemplate { ctx })
+}
+```
+
+The base template sends the token on every HTMX request with `hx-headers` when a CSRF token exists:
 
 ```html
-{% extends "base.html" %}
-
-{% block title %}Create Post{% endblock %}
-
-{% block content %}
-<div class="container mx-auto p-4">
-    <h1 class="text-3xl font-bold mb-6">Create Post</h1>
-
-    <form
-        hx-post="/posts"
-        hx-target="#post-form"
-        hx-swap="outerHTML"
-        class="max-w-2xl"
-    >
-        <!-- CSRF Token -->
-        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-
-        <!-- Title Field -->
-        <div class="mb-4">
-            <label for="title" class="block text-sm font-medium mb-2">Title</label>
-            <input
-                type="text"
-                name="title"
-                id="title"
-                value="{{ title }}"
-                class="w-full px-3 py-2 border rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
-                required
-            >
-            {% if errors.title %}
-            <p class="text-red-500 text-sm mt-1">{{ errors.title }}</p>
-            {% endif %}
-        </div>
-
-        <!-- Content Field -->
-        <div class="mb-4">
-            <label for="content" class="block text-sm font-medium mb-2">Content</label>
-            <textarea
-                name="content"
-                id="content"
-                rows="6"
-                class="w-full px-3 py-2 border rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
-                required
-            >{{ content }}</textarea>
-            {% if errors.content %}
-            <p class="text-red-500 text-sm mt-1">{{ errors.content }}</p>
-            {% endif %}
-        </div>
-
-        <!-- Submit Button -->
-        <button
-            type="submit"
-            class="bg-blue-500 text-white px-4 py-2 rounded-lg hover:bg-blue-600"
-        >
-            Create Post
-        </button>
-    </form>
-
-    <div id="post-form"></div>
-</div>
-{% endblock %}
+<body{% if !ctx.csrf_token.is_empty() %} hx-headers='{"X-CSRF-Token": "{{ ctx.csrf_token | safe }}"}'{% endif %}>
 ```
 
-## Step 3: Create the Handler
+A hidden `csrf_token` input is still useful as a fallback for non-HTMX form posts, but it is not a substitute for the `csrf_protect` route layer.
 
-Create a handler that processes the form submission in `src/controllers/post.rs`:
+## 3. Return partial templates
+
+HTMX endpoints return HTML fragments. Return an error partial for validation failure and a success partial after performing the mutation:
 
 ```rust
-use axum::{
-    extract::{Form, State},
-    response::{Html, IntoResponse},
-};
-use serde::Deserialize;
-use crate::app::AppState;
-use crate::middleware::auth::CurrentUser;
-use crate::models::Post;
-use crate::util::errors::{db_error, AppResult};
-use crate::router::HtmlTemplate;
+use axum::extract::Form;
+use axum::response::{IntoResponse, Response};
 
-#[derive(Deserialize)]
-pub struct CreatePostForm {
-    pub csrf_token: String,
-    pub title: String,
-    pub content: String,
-}
+pub async fn contact_submit(
+    ctx: PageContext,
+    Form(form): Form<ContactForm>,
+) -> Response {
+    let errors = form.validate();
 
-pub async fn create_post(
-    CurrentUser(user): CurrentUser,
-    State(state): State<AppState>,
-    Form(form): Form<CreatePostForm>,
-) -> AppResult<impl IntoResponse> {
-    // Validate CSRF token
-    // (Implement CSRF validation logic)
-
-    // Validate form data
-    let mut errors = std::collections::HashMap::new();
-
-    if form.title.trim().is_empty() {
-        errors.insert("title", "Title is required".to_string());
-    }
-
-    if form.content.trim().is_empty() {
-        errors.insert("content", "Content is required".to_string());
-    }
-
-    if form.title.len() > 200 {
-        errors.insert("title", "Title must be less than 200 characters".to_string());
-    }
-
-    // Return form with errors if validation fails
     if !errors.is_empty() {
-        return Ok(HtmlTemplate(CreatePostTemplate {
-            csrf_token: form.csrf_token,
-            title: form.title,
-            content: form.content,
-            errors,
-        }).into_response());
+        return HtmlTemplate::new(ContactErrorsTemplate { ctx, errors }).into_response();
     }
 
-    // Create the post
-    let mut db = state.0.database.db_clone();
+    // Perform the mutation here.
 
-    let post = toasty::create!(Post {
-        user_id: user.id,
-        title: form.title,
-        content: form.content,
-        published: false,
-        created_at: jiff::Timestamp::now(),
-        updated_at: jiff::Timestamp::now(),
+    HtmlTemplate::new(ContactSuccessTemplate {
+        name: form.name,
+        email: form.email,
     })
-    .exec(&mut db)
-    .await
-    .map_err(db_error)?;
-
-    // Return success message or redirect
-    Ok(Html(r#"
-        <div class="bg-green-100 border border-green-400 text-green-700 px-4 py-3 rounded">
-            Post created successfully!
-        </div>
-    "#).into_response())
+    .into_response()
 }
 ```
 
-## Step 4: Create the Success Template
-
-Create a template for successful form submission:
-
-```html
-<div class="bg-green-100 border border-green-400 text-green-700 px-4 py-3 rounded mb-4">
-    <p>Post created successfully!</p>
-    <a href="/posts/{{ post_id }}" class="underline">View post</a>
-</div>
-```
-
-## Step 5: Add the Route
-
-Add the form and submission routes to your router:
-
-```rust
-use axum::routing::{get, post};
-use crate::controllers::post;
-
-.route("/posts/new", get(post::new_post_form))
-.route("/posts", post(post::create_post))
-```
-
-## Complete Example
-
-Here's a complete example for a post creation form:
-
-### Template (`templates/create_post.html`)
-
-```html
-{% extends "base.html" %}
-
-{% block title %}Create Post{% endblock %}
-
-{% block content %}
-<div class="container mx-auto p-4" id="post-form-container">
-    <h1 class="text-3xl font-bold mb-6">Create Post</h1>
-
-    <form
-        hx-post="/posts"
-        hx-target="#post-form-container"
-        hx-swap="outerHTML"
-        class="max-w-2xl space-y-4"
-    >
-        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-
-        <div>
-            <label for="title" class="block text-sm font-medium mb-2">Title</label>
-            <input
-                type="text"
-                name="title"
-                id="title"
-                value="{{ title }}"
-                class="w-full px-3 py-2 border rounded-lg"
-                required
-            >
-            {% if errors.title %}
-            <p class="text-red-500 text-sm mt-1">{{ errors.title }}</p>
-            {% endif %}
-        </div>
-
-        <div>
-            <label for="content" class="block text-sm font-medium mb-2">Content</label>
-            <textarea
-                name="content"
-                id="content"
-                rows="6"
-                class="w-full px-3 py-2 border rounded-lg"
-                required
-            >{{ content }}</textarea>
-            {% if errors.content %}
-            <p class="text-red-500 text-sm mt-1">{{ errors.content }}</p>
-            {% endif %}
-        </div>
-
-        <button
-            type="submit"
-            class="bg-blue-500 text-white px-4 py-2 rounded-lg hover:bg-blue-600"
-        >
-            Create Post
-        </button>
-    </form>
-</div>
-{% endblock %}
-```
-
-### Controller (`src/controllers/post.rs`)
-
-```rust
-use axum::{extract::{Form, State}, response::Html};
-use serde::Deserialize;
-use std::collections::HashMap;
-use crate::app::AppState;
-use crate::middleware::auth::CurrentUser;
-use crate::util::errors::AppResult;
-
-#[derive(Deserialize)]
-pub struct CreatePostForm {
-    pub csrf_token: String,
-    pub title: String,
-    pub content: String,
-}
-
-pub async fn new_post_form(
-    CsrfToken(csrf_token): CsrfToken,
-) -> AppResult<HtmlTemplate<CreatePostTemplate>> {
-    Ok(HtmlTemplate(CreatePostTemplate {
-        csrf_token,
-        title: String::new(),
-        content: String::new(),
-        errors: HashMap::new(),
-    }))
-}
-
-pub async fn create_post(
-    CurrentUser(user): CurrentUser,
-    State(state): State<AppState>,
-    Form(form): Form<CreatePostForm>,
-) -> AppResult<Html<String>> {
-    let mut errors = HashMap::new();
-
-    if form.title.trim().is_empty() {
-        errors.insert("title", "Title is required".to_string());
-    }
-
-    if form.content.trim().is_empty() {
-        errors.insert("content", "Content is required".to_string());
-    }
-
-    if !errors.is_empty() {
-        let template = CreatePostTemplate {
-            csrf_token: form.csrf_token,
-            title: form.title,
-            content: form.content,
-            errors,
-        };
-        return Ok(Html(template.render().unwrap()));
-    }
-
-    // Create post logic here...
-
-    Ok(Html(r#"
-        <div class="bg-green-100 border border-green-400 text-green-700 px-4 py-3 rounded">
-            Post created successfully!
-            <a href="/dashboard" class="underline ml-2">Return to dashboard</a>
-        </div>
-    "#.to_string()))
-}
-```
-
-### Template Struct (`src/templates/mod.rs`)
+The partial structs are ordinary Askama templates:
 
 ```rust
 #[derive(Template)]
-#[template(path = "create_post.html")]
-pub struct CreatePostTemplate {
-    pub csrf_token: String,
-    pub title: String,
-    pub content: String,
-    pub errors: HashMap<String, String>,
+#[template(path = "examples/contact_errors.html")]
+struct ContactErrorsTemplate {
+    ctx: PageContext,
+    errors: Vec<String>,
 }
 ```
 
-## HTMX Attributes Reference
+## 4. Write the HTMX form
 
-Common HTMX attributes for forms:
-
-- `hx-post="/url"` - Send POST request to URL
-- `hx-target="#element"` - Update specific element with response
-- `hx-swap="outerHTML"` - Replace entire element (options: innerHTML, outerHTML, beforebegin, afterend, etc.)
-- `hx-indicator="#loading"` - Show loading indicator during request
-- `hx-disabled-elt="button"` - Disable elements during request
-
-## Loading Indicators
-
-Add a loading indicator:
+Target the element that should receive the partial response:
 
 ```html
-<div id="loading" class="hidden">
-    <div class="spinner">Loading...</div>
-</div>
-
-<form hx-post="/posts" hx-indicator="#loading">
-    <!-- form fields -->
-</form>
-```
-
-## Client-Side Validation
-
-Add HTML5 validation attributes:
-
-```html
-<input
-    type="text"
-    name="title"
-    required
-    minlength="3"
-    maxlength="200"
-    pattern="[a-zA-Z0-9\s]+"
+<form
+    hx-post="/examples/contact"
+    hx-target="#form-result"
+    hx-swap="innerHTML"
+    hx-indicator="#loading-indicator"
 >
+    <input type="hidden" name="csrf_token" value="{{ ctx.csrf_token }}">
+    <!-- fields -->
+</form>
+
+<div id="form-result" aria-live="assertive"></div>
 ```
 
-## Testing HTMX Forms
+Useful attributes:
 
-Test form submission with curl:
+- `hx-post`: endpoint for the submission
+- `hx-target`: element replaced or updated by the response
+- `hx-swap`: insertion mode (`innerHTML`, `outerHTML`, `beforeend`, and so on)
+- `hx-indicator`: element shown while the request is running
+- `hx-disabled-elt`: element disabled while the request is running
 
-```bash
-curl -X POST http://localhost:8888/posts \
-  -H "Content-Type: application/x-www-form-urlencoded" \
-  -d "csrf_token=token&title=Test&content=Content"
+## 5. Register and protect the route
+
+Register separate GET and POST routes when the POST needs different middleware:
+
+```rust
+.route("/examples/contact", get(contact_page))
+.route("/examples/contact", post(contact_submit))
 ```
 
-## Next Steps
+For an authenticated mutation, place it in the same kind of protected route group used for the built-in API mutations:
 
-- Learn how to [add a protected route](ADD_PROTECTED_ROUTE.md) for form access
-- Learn about [CSRF protection best practices](MIDDLEWARE.md)
-- Review the [production checklist](PRODUCTION_CHECKLIST.md)
+```rust
+.route_layer(axum::middleware::from_fn(csrf_protect))
+.route_layer(axum::middleware::from_fn_with_state(
+    state.clone(),
+    require_auth,
+))
+```
+
+The existing contact example is anonymous, so it relies on `SameSite=Lax`, origin verification, and rate limiting rather than session CSRF validation. Authenticated cookie-based mutations must be behind `csrf_protect`.
+
+## 6. Database-backed forms
+
+For a mutation that writes to the database, take `State(state): State<AppState>` and use the same Toasty patterns as `src/controllers/post.rs`:
+
+```rust
+let mut db = state.0.database.db_clone();
+
+toasty::create!(Post {
+    user_id,
+    title: form.title,
+    content: form.content,
+    published: false,
+    created_at: jiff::Timestamp::now(),
+    updated_at: jiff::Timestamp::now(),
+})
+.exec(&mut db)
+.await
+.map_err(db_error)?;
+```
+
+Use ownership-aware filters when updating existing records; see [Add a Protected Route](ADD_PROTECTED_ROUTE.md).
+
+## Testing
+
+Unit-test validation on the form type and integration-test the endpoint. The generated project contains examples in `src/controllers/examples.rs` and `src/tests/examples.rs`.
+
+## Next steps
+
+- [Add a protected route](ADD_PROTECTED_ROUTE.md)
+- [CSRF protection](CSRF_PROTECTION.md)
+- [HTMX + Askama patterns](HTMX_ASKAMA_PATTERNS.md)

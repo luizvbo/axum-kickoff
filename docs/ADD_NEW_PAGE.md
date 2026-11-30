@@ -1,109 +1,10 @@
 # Add a New Page
 
-This guide shows you how to add a new page to your application.
+The generated project already contains working pages in `src/controllers/examples.rs` and `src/router.rs`. Copy one of those slices rather than creating a separate template module — template structs are colocated with their controllers.
 
-## Overview
+## 1. Create the template
 
-Adding a page involves four steps:
-1. Create a route in the router
-2. Create a handler function in a controller
-3. Create an Askama template
-4. Link to the page from your layout or navigation
-
-## Step 1: Create the Route
-
-Add a new route in `src/router.rs`:
-
-```rust
-use axum::routing::get;
-use crate::controllers::your_controller;
-
-// In your router function
-.route("/about", get(your_controller::about_page))
-```
-
-## Step 2: Create the Handler
-
-Create a handler function in `src/controllers/your_controller.rs` (or add to an existing controller):
-
-```rust
-use axum::extract::State;
-use crate::app::AppState;
-use crate::util::errors::AppResult;
-use crate::router::HtmlTemplate;
-
-pub async fn about_page(
-    State(state): State<AppState>,
-) -> AppResult<HtmlTemplate<AboutTemplate>> {
-    // Fetch any data you need for the template
-    let context = "Your data here";
-
-    Ok(HtmlTemplate(AboutTemplate { context }))
-}
-```
-
-## Step 3: Create the Template
-
-Create a new template file in `templates/about.html`:
-
-```html
-{% extends "base.html" %}
-
-{% block title %}About{% endblock %}
-
-{% block content %}
-<div class="container">
-    <h1>About</h1>
-    <p>{{ context }}</p>
-</div>
-{% endblock %}
-```
-
-Define the template struct in `src/templates/mod.rs`:
-
-```rust
-use askama::Template;
-
-#[derive(Template)]
-#[template(path = "about.html")]
-pub struct AboutTemplate {
-    pub context: String,
-}
-```
-
-## Step 4: Link from Layout
-
-Add a link to your new page in `templates/base.html` or your navigation component:
-
-```html
-<nav>
-    <a href="/">Home</a>
-    <a href="/about">About</a>
-</nav>
-```
-
-## Complete Example
-
-Here's a complete example for a simple "About" page:
-
-### Router (`src/router.rs`)
-
-```rust
-.route("/about", get(controllers::home::about))
-```
-
-### Controller (`src/controllers/home.rs`)
-
-```rust
-pub async fn about() -> AppResult<HtmlTemplate<AboutTemplate>> {
-    Ok(HtmlTemplate(AboutTemplate {
-        title: "About Us".to_string(),
-        description: "This is the about page.".to_string(),
-    }))
-}
-```
-
-### Template (`templates/about.html`)
+Create `templates/about.html`:
 
 ```html
 {% extends "base.html" %}
@@ -113,65 +14,111 @@ pub async fn about() -> AppResult<HtmlTemplate<AboutTemplate>> {
 {% block content %}
 <div class="container mx-auto p-4">
     <h1 class="text-3xl font-bold mb-4">{{ title }}</h1>
-    <p class="text-gray-700">{{ description }}</p>
+    <p>{{ description }}</p>
 </div>
 {% endblock %}
 ```
 
-### Template Struct (`src/templates/mod.rs`)
+## 2. Define the template struct and handler
+
+Add the Askama struct beside the controller code. Every full-page template needs `PageContext` because `base.html` uses the CSRF token, CSP nonce, navigation state, and application metadata it provides:
 
 ```rust
+use askama::Template;
+use axum::response::IntoResponse;
+use crate::router::{HtmlTemplate, PageContext};
+
 #[derive(Template)]
 #[template(path = "about.html")]
-pub struct AboutTemplate {
-    pub title: String,
-    pub description: String,
+struct AboutTemplate {
+    ctx: PageContext,
+    title: String,
+    description: String,
+}
+
+pub async fn about_page(ctx: PageContext) -> impl IntoResponse {
+    HtmlTemplate::new(AboutTemplate {
+        ctx,
+        title: "About".to_string(),
+        description: "About this application.".to_string(),
+    })
 }
 ```
 
-## Testing Your Page
+`HtmlTemplate::new` renders the template and converts Askama render failures into application error responses.
 
-Start the server and visit your new page:
+## 3. Register the route
+
+Import the handler in `src/router.rs` and add it to the appropriate router:
+
+```rust
+.route("/about", get(about_page))
+```
+
+Public pages belong with the existing public page routes. Authenticated pages belong in a protected route group; see [Add a Protected Route](ADD_PROTECTED_ROUTE.md).
+
+## 4. Link to the page
+
+Add a normal local link from a page or navigation template:
+
+```html
+<a href="/about">About</a>
+```
+
+## Dynamic data
+
+For database-backed pages, extract `State<AppState>` and follow the query style used in `src/controllers/post.rs`:
+
+```rust
+use axum::extract::State;
+use crate::app::AppState;
+use crate::models::User;
+use crate::util::errors::{db_error, AppResult};
+
+pub async fn about_page(
+    ctx: PageContext,
+    State(state): State<AppState>,
+) -> AppResult<impl IntoResponse> {
+    let mut db = state.0.database.db_clone();
+    let user_count = User::filter(User::fields().is_active().eq(true))
+        .count()
+        .exec(&mut db)
+        .await
+        .map_err(db_error)?;
+
+    Ok(HtmlTemplate::new(AboutTemplate {
+        ctx,
+        title: "About".to_string(),
+        description: format!("{user_count} active users"),
+    }))
+}
+```
+
+Adjust the template struct and template fields together; Askama compile errors usually mean a field is missing, unused, or named differently in the template.
+
+## Full-page and HTMX partial responses
+
+If one endpoint should render a full page for normal browser requests and a smaller fragment for HTMX requests, use `with_partial`:
+
+```rust
+HtmlTemplate::new(AboutTemplate { ctx, title, description })
+    .with_partial(AboutPartialTemplate { description })
+```
+
+The built-in server-time endpoint in `src/router.rs` demonstrates this pattern.
+
+## Test the page
+
+Start the server:
 
 ```bash
 cargo run -- server
 ```
 
-Navigate to `http://localhost:8888/about` in your browser.
+Then visit `http://localhost:8888/about`. For regression coverage, add a request test beside the examples in `src/tests/examples.rs`.
 
-## Adding Dynamic Data
+## Next steps
 
-To pass dynamic data to your template, modify your handler to fetch data from the database or other sources:
-
-```rust
-pub async fn about_page(
-    State(state): State<AppState>,
-) -> AppResult<HtmlTemplate<AboutTemplate>> {
-    let mut db = state.0.database.db_clone();
-
-    // Fetch data using Toasty
-    let users = User::all().exec(&mut db).await
-        .map_err(db_error)?;
-
-    Ok(HtmlTemplate(AboutTemplate {
-        user_count: users.len(),
-    }))
-}
-```
-
-Update your template to use the data:
-
-```html
-{% block content %}
-<div class="container">
-    <h1>About</h1>
-    <p>We have {{ user_count }} users!</p>
-</div>
-{% endblock %}
-```
-
-## Next Steps
-
-- Learn how to [add a new model](ADD_NEW_MODEL.md)
-- Learn how to [add a protected route](ADD_PROTECTED_ROUTE.md)
-- Learn how to [add an HTMX form](ADD_HTMX_FORM.md)
+- [Add an HTMX form](ADD_HTMX_FORM.md)
+- [Add a protected route](ADD_PROTECTED_ROUTE.md)
+- [Database guide](DATABASE.md)

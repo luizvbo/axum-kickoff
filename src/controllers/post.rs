@@ -15,6 +15,7 @@ use crate::models::token::ActionScope;
 use crate::models::Post;
 use crate::util::auth::{AuthCheck, Authentication};
 use crate::util::errors::{bad_request, db_error, not_found, AppResult};
+use crate::util::pagination::resolve as resolve_pagination;
 use crate::util::ApiResponse;
 
 /// Request body for creating a new post
@@ -42,18 +43,15 @@ pub struct PostResponse {
     pub updated_at: String,
 }
 
-const DEFAULT_PER_PAGE: usize = 20;
-const MAX_PER_PAGE: usize = 100;
-
 /// Query parameters for post list pagination
 #[derive(Debug, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
 pub struct ListPostsParams {
-    /// Page number (1-based, default 1)
-    #[param(minimum = 1)]
+    /// Page number (1-based, default 1, max 100000)
+    #[param(minimum = 1, maximum = 100000)]
     pub page: Option<u32>,
     /// Items per page (default 20, max 100)
-    #[param(minimum = 1)]
+    #[param(minimum = 1, maximum = 100)]
     pub per_page: Option<u32>,
 }
 
@@ -81,12 +79,7 @@ pub async fn list_posts(
     State(state): State<AppState>,
     Query(params): Query<ListPostsParams>,
 ) -> AppResult<Json<ListPostsResponse>> {
-    let page = params.page.unwrap_or(1).max(1);
-    let per_page = params
-        .per_page
-        .map(|p| (p as usize).clamp(1, MAX_PER_PAGE))
-        .unwrap_or(DEFAULT_PER_PAGE);
-    let offset = ((page - 1) as usize).saturating_mul(per_page);
+    let (page, per_page, offset) = resolve_pagination(params.page, params.per_page);
 
     let mut db = state.0.database.db_clone();
 

@@ -8,6 +8,7 @@ use axum::{
     response::{IntoResponse, Json},
 };
 use serde::{Deserialize, Serialize};
+use toasty::sql;
 use utoipa::{IntoParams, ToSchema};
 
 use crate::app::AppState;
@@ -16,6 +17,7 @@ use crate::models::token::{ActionScope, ResourceScope};
 use crate::models::ApiToken;
 use crate::util::auth::{AuthCheck, Authentication};
 use crate::util::errors::{bad_request, db_error, AppResult};
+use crate::util::pagination::resolve as resolve_pagination;
 use crate::util::ApiResponse;
 use crate::util::PlainToken;
 
@@ -195,6 +197,15 @@ pub async fn create_token(
         .and_then(|scopes| serde_json::to_string(scopes).ok());
 
     let mut db = state.0.database.db_clone();
+    let mut tx = db.transaction().await.map_err(db_error)?;
+
+    // Serialize token creation for this user so the count-and-insert cap is
+    // atomic. The user row lock is held only for this short transaction.
+    sql::query("SELECT id FROM users WHERE id = $1 FOR UPDATE")
+        .bind(user_id)
+        .exec(&mut tx)
+        .await
+        .map_err(db_error)?;
 
     // Bound token accumulation per user like crates.io; revoked and expired
     // tokens no longer count against the cap.
@@ -207,7 +218,7 @@ pub async fn create_token(
                 .or(ApiToken::fields().expired_at().gt(jiff::Timestamp::now())),
         )
         .count()
-        .exec(&mut db)
+        .exec(&mut tx)
         .await
         .map_err(db_error)?;
 
@@ -228,9 +239,11 @@ pub async fn create_token(
         action_scopes: action_scopes_json,
         expired_at: validated.expires_at,
     })
-    .exec(&mut db)
+    .exec(&mut tx)
     .await
     .map_err(db_error)?;
+
+    tx.commit().await.map_err(db_error)?;
 
     // Convert scopes back to strings for response
     let resource_scopes_response = validated.resource_scopes.map(|scopes| {
@@ -263,11 +276,11 @@ pub async fn create_token(
 #[derive(Debug, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
 pub struct ListTokensParams {
-    /// Page number (1-based, default 1)
-    #[param(minimum = 1)]
+    /// Page number (1-based, default 1, max 100000)
+    #[param(minimum = 1, maximum = 100000)]
     pub page: Option<u32>,
     /// Items per page (default 20, max 100)
-    #[param(minimum = 1)]
+    #[param(minimum = 1, maximum = 100)]
     pub per_page: Option<u32>,
 }
 
@@ -278,9 +291,6 @@ pub struct ListTokensResponse {
     pub page: u32,
     pub per_page: usize,
 }
-
-const DEFAULT_TOKEN_PER_PAGE: usize = 20;
-const MAX_TOKEN_PER_PAGE: usize = 100;
 
 /// Maximum active (non-revoked, non-expired) API tokens per user —
 /// crates.io uses the same cap.
@@ -316,12 +326,7 @@ pub async fn list_tokens(
 ) -> AppResult<impl IntoResponse> {
     AuthCheck::only_cookie().check(&auth)?;
 
-    let page = params.page.unwrap_or(1).max(1);
-    let per_page = params
-        .per_page
-        .map(|p| (p as usize).clamp(1, MAX_TOKEN_PER_PAGE))
-        .unwrap_or(DEFAULT_TOKEN_PER_PAGE);
-    let offset = ((page - 1) as usize).saturating_mul(per_page);
+    let (page, per_page, offset) = resolve_pagination(params.page, params.per_page);
 
     let mut db = state.0.database.db_clone();
 
