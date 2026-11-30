@@ -133,9 +133,8 @@ Database backend:
 
 The storage layer in `src/storage.rs` provides a pluggable abstraction:
 
-- **Local Filesystem**: Default for development
-- **S3 Compatible**: AWS S3, MinIO, DigitalOcean Spaces
-- **In-Memory**: For testing
+- **Local Filesystem**: Implemented backend for development and single-instance deployments
+- **S3 Compatible**: Planned extension for shared storage such as AWS S3, MinIO, or DigitalOcean Spaces
 
 See [Storage Documentation](STORAGE.md) for details.
 
@@ -153,9 +152,8 @@ See [Authentication Documentation](AUTHENTICATION.md) for details.
 
 Rate limiting uses a token bucket algorithm:
 
-- **In-Memory**: Default for single-instance deployments
-- **Database-Backed**: Optional for distributed systems
-- **Redis**: Optional for high-throughput scenarios
+- **PostgreSQL-Backed**: Implemented persistent backend shared by application instances
+- **Redis**: Planned optional backend for high-throughput distributed scenarios
 
 See [Rate Limiting Documentation](RATE_LIMITING.md) for details.
 
@@ -232,7 +230,7 @@ Controller → Database Model → Toasty ORM → Database
 ### File Uploads
 
 ```
-Controller → Storage Backend → File System / S3
+Controller → Storage Backend → Local File System
            ← File URL        ← Upload Result
 ```
 
@@ -324,7 +322,7 @@ See [QuickWit Integration](quickwit-integration.md) for details.
 
 - **Per-Action Limits**: Different limits for different actions
 - **Token Bucket**: Fair throttling algorithm
-- **Distributed Support**: Database/Redis backends
+- **Distributed Support**: PostgreSQL-backed shared state
 
 ## Scalability Considerations
 
@@ -341,8 +339,8 @@ Default configuration supports single-instance deployments:
 For horizontal scaling:
 
 - **PostgreSQL**: Scale the shared database vertically or with managed replicas
-- **Redis Rate Limiting**: Distributed rate limiting
-- **S3 Storage**: Shared file storage
+- **Redis Rate Limiting**: Planned distributed rate limiting
+- **S3 Storage**: Planned shared file storage
 - **Load Balancer**: Nginx, HAProxy, or cloud LB
 
 See [Deployment Documentation](DEPLOYMENT.md) for scaling guidance.

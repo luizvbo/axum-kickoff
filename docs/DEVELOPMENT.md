@@ -517,9 +517,8 @@ the template repository. `SKIP` them when committing template changes and rely
 on the render CI. `cargo fmt`/`clippy`/`doc`/`test`/`deny`/`machete`/`audit`
 all run against rendered output in `template-ci.yml`.
 
-For the full mechanism reference (placeholder list, tag-placement rules,
-conditional-file handling) see [docs/TEMPLATE.md](TEMPLATE.md), which applies
-to the template repository only and is not shipped to generated projects.
+The template repository contains additional authoring documentation that is
+not shipped to generated projects.
 
 ## Resources
 

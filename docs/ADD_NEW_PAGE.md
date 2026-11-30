@@ -134,7 +134,7 @@ pub struct AboutTemplate {
 Start the server and visit your new page:
 
 ```bash
-cargo run --bin {{project-name}} -- server
+cargo run -- server
 ```
 
 Navigate to `http://localhost:8888/about` in your browser.

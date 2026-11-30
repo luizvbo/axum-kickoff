@@ -1,14 +1,13 @@
 # Rate Limiting
 
-This document describes the rate limiting system in {{project-name}}, including in-memory, database-backed, and Redis implementations.
+This document describes the implemented PostgreSQL-backed rate limiting system in {{project-name}} and the design for a future Redis upgrade.
 
 ## Overview
 
 Rate limiting protects your application from abuse by throttling requests based on action types. {{project-name}} supports multiple backends:
 
-- **In-Memory**: Default for single-instance deployments
-- **Database-Backed**: PostgreSQL-backed, shared by application instances
-- **Redis**: For high-throughput distributed systems
+- **PostgreSQL-Backed**: Implemented persistent backend shared by application instances
+- **Redis**: Planned backend for high-throughput distributed systems
 
 ## Algorithm
 
@@ -140,7 +139,9 @@ CREATE TABLE rate_limit_overrides (
 - When per-user overrides are needed
 - When persistence is required
 
-## Redis Rate Limiting
+## Redis Rate Limiting Upgrade Design
+
+Redis rate limiting is not implemented by the template. This section is an upgrade design.
 
 ### Overview
 

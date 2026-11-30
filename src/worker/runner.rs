@@ -8,7 +8,8 @@
 //! If the worker crashes mid-job, the lease expires and the row becomes
 //! claimable again on the next poll. Because a job may therefore run more
 //! than once, [`Job`] handlers must be idempotent (the same convention
-//! crates.io documents for its background jobs).
+//! crates.io documents for its background jobs). There is no lease heartbeat:
+//! every job must complete within the configured visibility timeout.
 //!
 //! On success the row is deleted. On failure the lease is released and the
 //! job is rescheduled via `run_at` with exponential backoff; once it has been
@@ -137,26 +138,32 @@ impl Runner {
 
     /// How long to wait between polls when no job is available.
     pub fn poll_interval(mut self, interval: Duration) -> Self {
+        assert!(!interval.is_zero(), "poll interval must be nonzero");
         self.poll_interval = interval;
         self
     }
 
     /// Which queue this runner consumes.
     pub fn queue(mut self, queue: impl Into<String>) -> Self {
-        self.queue = queue.into();
+        let queue = queue.into();
+        assert!(!queue.trim().is_empty(), "queue must not be empty");
+        self.queue = queue;
         self
     }
 
     /// Identifier written to `locked_by` when this runner claims a job.
     /// Defaults to a random UUID so each worker instance is distinct.
     pub fn worker_id(mut self, worker_id: impl Into<String>) -> Self {
-        self.worker_id = worker_id.into();
+        let worker_id = worker_id.into();
+        assert!(!worker_id.trim().is_empty(), "worker ID must not be empty");
+        self.worker_id = worker_id;
         self
     }
 
     /// How long a claimed job stays invisible to other workers before its
     /// lease expires and the row can be reclaimed. Defaults to 10 minutes.
     pub fn visibility_timeout(mut self, timeout: Duration) -> Self {
+        assert!(!timeout.is_zero(), "visibility timeout must be nonzero");
         self.visibility_timeout = timeout;
         self
     }
@@ -164,6 +171,7 @@ impl Runner {
     /// Maximum number of attempts before a failing job is marked dead
     /// (`failed_at` set) instead of being rescheduled. Defaults to 25.
     pub fn max_retries(mut self, max_retries: i32) -> Self {
+        assert!(max_retries >= 0, "max retries must not be negative");
         self.max_retries = max_retries;
         self
     }
@@ -171,6 +179,7 @@ impl Runner {
     /// How often the runner enqueues the recurring [`CleanupJob`].
     /// Defaults to one hour.
     pub fn cleanup_interval(mut self, interval: Duration) -> Self {
+        assert!(!interval.is_zero(), "cleanup interval must be nonzero");
         self.cleanup_interval = interval;
         self
     }

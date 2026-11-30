@@ -313,5 +313,5 @@ async fn test_dashboard_requires_auth() {
 ## Next Steps
 
 - Learn how to [add an HTMX form](ADD_HTMX_FORM.md) for creating resources
-- Learn about [API token authentication](../AUTHENTICATION.md)
+- Learn about [API token authentication](AUTHENTICATION.md)
 - Review the [production checklist](PRODUCTION_CHECKLIST.md)

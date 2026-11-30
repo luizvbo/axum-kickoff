@@ -1,6 +1,6 @@
 # {{project-name}}
 
-A production-ready Rust web application built on [Axum](https://github.com/tokio-rs/axum), following best practices from the [crates.io](https://github.com/rust-lang/crates.io) backend implementation.
+A production-oriented Rust web application starter built on [Axum](https://github.com/tokio-rs/axum), following best practices from the [crates.io](https://github.com/rust-lang/crates.io) backend implementation.
 
 > Generated with [cargo-generate](https://github.com/cargo-generate/cargo-generate) from
 > [axum-kickoff](https://github.com/luizvbo/axum-kickoff).
@@ -60,7 +60,7 @@ The server will start on `http://localhost:8888` by default.
 
 ### Configuration
 
-Set the following environment variables in `.env`:
+Set the following minimal local-development environment variables in `.env`. See `.env.sample` and the configuration documentation for the complete reference:
 
 ```bash
 # Environment (defaults to production when unset)

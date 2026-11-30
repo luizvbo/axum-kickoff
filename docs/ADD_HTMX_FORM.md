@@ -412,5 +412,5 @@ curl -X POST http://localhost:8888/posts \
 ## Next Steps
 
 - Learn how to [add a protected route](ADD_PROTECTED_ROUTE.md) for form access
-- Learn about [CSRF protection best practices](../MIDDLEWARE.md)
+- Learn about [CSRF protection best practices](MIDDLEWARE.md)
 - Review the [production checklist](PRODUCTION_CHECKLIST.md)

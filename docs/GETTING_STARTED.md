@@ -361,7 +361,7 @@ chmod 755 ./uploads
 
 ## Getting Help
 
-- Check the [Documentation](README.md#documentation) for detailed guides
+- Check the [Documentation](../README.md#documentation) for detailed guides
 - Review existing [Issues](https://github.com/your-org/{{project-name}}/issues)
 - Open a new issue if you encounter problems
 

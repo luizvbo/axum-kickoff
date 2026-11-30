@@ -455,4 +455,3 @@ See `Cargo.toml` for current dependencies.
 - [Architecture Documentation](ARCHITECTURE.md)
 - [Development Documentation](DEVELOPMENT.md)
 - [Configuration Documentation](CONFIGURATION.md)
-- [crates.io Comparison](CRATES_IO_COMPARISON.md) (archived)
