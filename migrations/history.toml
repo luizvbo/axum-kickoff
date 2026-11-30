@@ -1,31 +1,16 @@
 version = 1
 
 [[migrations]]
-id = 8554247116241872352
+id = 7099687486974527665
 name = "0000_migration.sql"
 snapshot_name = "0000_snapshot.toml"
 
 [[migrations]]
-id = 6427383451868931045
+id = 952850571567652388
 name = "0001_migration.sql"
 snapshot_name = "0001_snapshot.toml"
 
 [[migrations]]
-id = 7941505478684009778
+id = 2945039485565973550
 name = "0002_migration.sql"
 snapshot_name = "0002_snapshot.toml"
-
-[[migrations]]
-id = 6110272942702800491
-name = "0003_migration.sql"
-snapshot_name = "0003_snapshot.toml"
-
-[[migrations]]
-id = 4154662143090366808
-name = "0004_migration.sql"
-snapshot_name = "0004_snapshot.toml"
-
-[[migrations]]
-id = 3707110185872512125
-name = "0005_migration.sql"
-snapshot_name = "0005_snapshot.toml"

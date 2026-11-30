@@ -6,7 +6,7 @@ This guide will help you get {{project-name}} up and running on your local machi
 
 - **Rust**: 1.70 or later ([Install Rust](https://rustup.rs/))
 - **Git**: For cloning the repository
-- **SQLite**: Usually pre-installed on most systems, or install via package manager
+- **PostgreSQL**: Running locally or reachable over the network
 
 ### Installing Rust
 
@@ -14,20 +14,22 @@ This guide will help you get {{project-name}} up and running on your local machi
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 ```
 
-### Installing SQLite
+### Installing PostgreSQL
 
 **Ubuntu/Debian:**
 ```bash
-sudo apt-get install sqlite3 libsqlite3-dev
+sudo apt-get install postgresql postgresql-contrib
+sudo systemctl start postgresql
 ```
 
 **macOS:**
 ```bash
-brew install sqlite
+brew install postgresql
+brew services start postgresql
 ```
 
 **Windows:**
-Download from [SQLite官网](https://www.sqlite.org/download.html)
+Download from [postgresql.org](https://www.postgresql.org/download/windows/)
 
 ## Installation
 
@@ -58,7 +60,7 @@ PORT=8888
 DOMAIN_NAME=localhost
 
 # Database
-DATABASE_URL=sqlite:{{project-name}}.db
+DATABASE_URL=postgresql://postgres:postgres@localhost:5432/{{crate_name}}
 
 # Session Key (generate a secure random key)
 SESSION_KEY=your-secret-key-minimum-64-bytes-long
@@ -138,9 +140,14 @@ Use the output as your `SESSION_KEY` in `.env`.
 
 ### 5. Run Database Migrations
 
-{{project-name}} uses Toasty ORM for database management. The schema is defined in `src/models/` and migrations are handled automatically on first run.
+{{project-name}} uses Toasty ORM for database management. Create the development database if it does not exist, then apply the embedded migrations:
 
-For development, SQLite will create the database file automatically on first startup.
+```bash
+createdb {{crate_name}}
+cargo run --bin {{project-name}} -- migrate
+```
+
+If `createdb` cannot authenticate as your PostgreSQL user, create the database with your database administration tool instead.
 
 ### 6. Start the Server
 
@@ -252,7 +259,8 @@ Familiarize yourself with the project structure:
 ### Running Tests
 
 ```bash
-# Run all tests
+# Run all tests (requires PostgreSQL; TEST_DATABASE_URL defaults to
+# postgresql://postgres:postgres@localhost:5432/postgres)
 cargo test
 
 # Run tests with output
@@ -290,11 +298,11 @@ Metrics will be available at `/metrics`.
 # Run database migrations (generate, apply, snapshot, ...)
 cargo run --bin {{project-name}} -- migrate migration generate
 
-# View SQLite database
-sqlite3 {{project-name}}.db
+# Open a PostgreSQL shell
+psql postgresql://postgres:postgres@localhost:5432/{{crate_name}}
 
-# Backup SQLite database
-cp {{project-name}}.db {{project-name}}.db.backup
+# Backup the database
+pg_dump postgresql://postgres:postgres@localhost:5432/{{crate_name}} > backup.sql
 ```
 
 ## Troubleshooting
@@ -312,11 +320,10 @@ PORT=3001
 Ensure the `DATABASE_URL` is correct:
 
 ```bash
-# For SQLite (file-based)
-DATABASE_URL=sqlite:{{project-name}}.db
+DATABASE_URL=postgresql://user:password@host:5432/{{crate_name}}
 
-# For SQLite (in-memory, for testing)
-DATABASE_URL=sqlite::memory:
+# Also verify that PostgreSQL is running and the database exists:
+psql "$DATABASE_URL" -c 'SELECT 1'
 ```
 
 ### OAuth Errors

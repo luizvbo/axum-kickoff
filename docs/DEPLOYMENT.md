@@ -16,7 +16,7 @@ This guide covers deploying {{project-name}} to production environments.
 Before deploying to production:
 
 - [ ] Generate secure session key (64+ bytes)
-- [ ] Configure PostgreSQL database (not SQLite)
+- [ ] Configure the production PostgreSQL database
 - [ ] Set up production OAuth apps for each enabled provider
 - [ ] Configure S3 or equivalent storage
 - [ ] Enable HTTPS with valid SSL certificate
@@ -589,7 +589,7 @@ Set up Prometheus and Grafana for visualization.
 
 For multiple instances:
 
-1. Use PostgreSQL instead of SQLite
+1. Scale PostgreSQL vertically or use a managed PostgreSQL service
 2. Use Redis for rate limiting (see [Rate Limiting Documentation](RATE_LIMITING.md))
 3. Use S3 for storage
 4. Set up load balancer (Nginx, HAProxy, or cloud LB)

@@ -12,7 +12,7 @@ This guide covers database operations in {{project-name}} using the Toasty ORM. 
 - [Querying Data](#querying-data)
 - [Relationships](#relationships)
 - [Raw SQL](#raw-sql)
-- [Database Backends](#database-backends)
+- [Database Backend](#database-backend)
 - [Testing](#testing)
 - [Known Limitations](#known-limitations)
 - [Troubleshooting](#troubleshooting)
@@ -21,8 +21,7 @@ This guide covers database operations in {{project-name}} using the Toasty ORM. 
 
 {{project-name}} uses Toasty ORM for database operations with the following characteristics:
 
-- **Default backend**: SQLite (zero-setup for development)
-- **Production backend**: PostgreSQL (migration path available)
+- **Backend**: PostgreSQL for development, testing, and production
 - **Schema definition**: Rust structs with `#[derive(toasty::Model)]`
 - **Migrations**: Automatic generation from model changes
 - **Type safety**: Compile-time checked queries
@@ -123,15 +122,10 @@ See [ADD_NEW_MODEL.md](ADD_NEW_MODEL.md) for a detailed walkthrough.
 The database connection is configured via the `DATABASE_URL` environment variable:
 
 ```bash
-# SQLite (file-based, default)
-DATABASE_URL=sqlite:./{{crate_name}}.db
-
-# SQLite (in-memory, for testing)
-DATABASE_URL=sqlite::memory:
-
-# PostgreSQL
 DATABASE_URL=postgresql://user:password@localhost:5432/{{crate_name}}
 ```
+
+The default development URL is `postgresql://postgres:postgres@localhost:5432/{{crate_name}}`. The database must already exist; create it with `createdb {{crate_name}}` or your PostgreSQL administration tool.
 
 ### Connection Pooling
 
@@ -377,80 +371,29 @@ When Toasty's query builder isn't sufficient, you can execute raw SQL.
 use toasty::sql;
 
 // Execute a raw SQL statement
-sql::query("UPDATE users SET is_active = false WHERE id = ?", [user_id])
+sql::query("UPDATE users SET is_active = false WHERE id = $1")
+    .bind(user_id)
     .exec(&db)
     .await?;
 
 // Execute a raw query and parse results
-let rows = sql::query("SELECT * FROM users WHERE provider = ? AND provider_user_id = ?", [provider, provider_user_id])
-    .fetch_all(&db)
+let rows = sql::query("SELECT * FROM users WHERE provider = $1 AND provider_user_id = $2")
+    .bind(provider)
+    .bind(provider_user_id)
+    .exec(&db)
     .await?;
-```
-
-### Using SQLite Directly
-
-For SQLite-specific operations, you can access the underlying connection:
-
-```rust
-use crate::db::Database;
-
-// This requires accessing the underlying Toasty Db
-// and then the raw SQLite connection
-// Implementation depends on Toasty's internal API
 ```
 
 **Note**: Raw SQL should be used sparingly, as it bypasses Toasty's type safety and migration system.
 
-## Database Backends
+## Database Backend
 
-### SQLite (Default)
+PostgreSQL is the only database backend:
 
-SQLite is the default database for development:
+- **Pros**: High concurrency, strong consistency, advanced indexing and constraints
+- **Cost**: Requires a running PostgreSQL server in development, tests, CI, and production
 
-- **Pros**: Zero-setup, embedded, file-based, great for development
-- **Cons**: Not suitable for high-concurrency production workloads
-- **Use case**: Development, testing, low-traffic applications
-
-#### SQLite Operations
-
-```bash
-# View database contents
-sqlite3 {{crate_name}}.db
-
-# Backup database
-cp {{crate_name}}.db {{crate_name}}.db.backup
-
-# Reset database (delete file)
-rm {{crate_name}}.db
-```
-
-#### SQLite in Testing
-
-For tests, use in-memory SQLite:
-
-```bash
-DATABASE_URL=sqlite::memory: cargo test
-```
-
-Or set it in your test environment:
-
-```rust
-#[tokio::test]
-async fn test_something() {
-    let db_url = "sqlite::memory:";
-    // ... test code
-}
-```
-
-### PostgreSQL (Production)
-
-PostgreSQL is recommended for production deployments:
-
-- **Pros**: High concurrency, advanced features, battle-tested
-- **Cons**: Requires separate database server
-- **Use case**: Production, high-traffic applications
-
-#### Switching to PostgreSQL
+### Local PostgreSQL Setup
 
 1. Install PostgreSQL:
 
@@ -469,7 +412,7 @@ brew services start postgresql
 createdb {{crate_name}}
 ```
 
-3. Update `.env`:
+3. Update `.env` if the default local credentials do not apply:
 
 ```bash
 DATABASE_URL=postgresql://username:password@localhost:5432/{{crate_name}}
@@ -481,37 +424,32 @@ DATABASE_URL=postgresql://username:password@localhost:5432/{{crate_name}}
 just migration-apply
 ```
 
-#### PostgreSQL Connection Pooling
-
-For production, consider using PgBouncer for connection pooling:
+### PostgreSQL Operations
 
 ```bash
-# Install PgBouncer
-sudo apt-get install pgbouncer
+# Open a database shell
+psql postgresql://postgres:postgres@localhost:5432/{{crate_name}}
 
-# Configure PgBouncer
-# Edit /etc/pgbouncer/pgbouncer.ini
+# Backup the database
+pg_dump postgresql://postgres:postgres@localhost:5432/{{crate_name}} > backup.sql
 ```
+
+### PostgreSQL Connection Pooling
+
+The application already maintains an internal connection pool. For large or highly concurrent production deployments, you can also use PgBouncer in transaction pooling mode after verifying it against the application's statements and session settings.
 
 ## Testing
 
-### Test Database Setup
+Tests require PostgreSQL. By default they connect to `postgresql://postgres:postgres@localhost:5432/postgres`; set `TEST_DATABASE_URL` to use another PostgreSQL database.
 
-Tests use a temporary SQLite database:
+Each test creates its own `t_<uuid>` schema on that shared database and sets the connection `search_path` to it. This keeps parallel tests isolated while avoiding the cost of creating a database per test. Schemas are dropped when the test finishes.
 
-```rust
-use tempfile::NamedTempFile;
+```bash
+# Use the default local PostgreSQL database
+cargo test
 
-#[tokio::test]
-async fn test_user_creation() {
-    let db_file = NamedTempFile::new().expect("Failed to create temp database");
-    let db_url = format!("sqlite:{}", db_file.path().display());
-
-    let config = DatabaseConfig { url: db_url };
-    let db = Database::from_config(&config).await.unwrap();
-
-    // ... test code
-}
+# Override the test database
+TEST_DATABASE_URL=postgresql://postgres:password@localhost:5432/myapp_test cargo test
 ```
 
 ### Test Utilities
@@ -519,6 +457,7 @@ async fn test_user_creation() {
 The project provides test utilities in `src/tests/`:
 
 - `test_app.rs` - Test application builder
+- `test_db.rs` - Per-test PostgreSQL schema management
 - `builders.rs` - Model builders for test data
 - `request_helper.rs` - HTTP request helpers
 
@@ -549,11 +488,6 @@ Toasty is a relatively new ORM with some limitations compared to more mature ORM
 - Automatic migrations may not handle all schema changes
 - Complex refactoring (renaming tables, changing column types) may require manual intervention
 - Rollback support is limited
-- SQLite does **not** enforce `FOREIGN KEY` / `REFERENCES` constraints. Toasty's
-  pool offers no per-connection hook to set `PRAGMA foreign_keys` (see
-  `src/db.rs`), and Toasty-generated migrations emit no FK clauses anyway.
-  Hand-written SQLite migrations that add them get no enforcement —
-  PostgreSQL enforces them normally.
 
 ### Query Builder Limitations
 
@@ -596,16 +530,6 @@ Toasty is a relatively new ORM with some limitations compared to more mature ORM
 2. Check for connection leaks (ensure connections are released)
 3. Reduce concurrent database operations
 
-### SQLite Lock Errors
-
-**Problem**: "database is locked" errors in SQLite.
-
-**Solutions**:
-
-1. SQLite has limited write concurrency, so consider PostgreSQL for high-write workloads
-2. Ensure transactions are short-lived
-3. Use WAL mode: `PRAGMA journal_mode=WAL;`
-
 ### Type Mismatch Errors
 
 **Problem**: Type mismatch between model and database.
@@ -630,7 +554,6 @@ Toasty is a relatively new ORM with some limitations compared to more mature ORM
 
 - [Toasty GitHub Repository](https://github.com/stepchowfun/toasty)
 - [Toasty Documentation](https://github.com/stepchowfun/toasty#readme)
-- [SQLite Documentation](https://www.sqlite.org/docs.html)
 - [PostgreSQL Documentation](https://www.postgresql.org/docs/)
 - [Jiff (Time Library)](https://github.com/Brendonovich/jiff)
 

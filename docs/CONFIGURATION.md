@@ -25,15 +25,10 @@ Configuration is managed through environment variables. The application reads th
 ### Database
 
 ```bash
-DATABASE_URL=sqlite:./{{crate_name}}.db
+DATABASE_URL=postgresql://user:password@host:port/database
 ```
 
-**Options:**
-- SQLite file: `sqlite:./path/to/database.db`
-- SQLite in-memory: `sqlite::memory:`
-- PostgreSQL: `postgresql://user:password@host:port/database`
-
-**Default:** `sqlite:./{{crate_name}}.db`
+**Default:** `postgresql://postgres:postgres@localhost:5432/{{crate_name}}` in development and test. `DATABASE_URL` is required in production.
 
 ### Session Key
 
@@ -411,10 +406,10 @@ Set different log levels for specific modules.
 ### Test Database URL
 
 ```bash
-TEST_DATABASE_URL=sqlite::memory:
+TEST_DATABASE_URL=postgresql://postgres:postgres@localhost:5432/postgres
 ```
 
-Database URL for tests. Defaults to in-memory SQLite if not set.
+PostgreSQL database URL for tests. Defaults to the value shown above if not set. Each test creates and drops its own schema inside that database.
 
 ## Feature Flags
 
@@ -459,7 +454,7 @@ For production deployment, ensure you have:
 
 1. **Secure Session Key**: Generate a cryptographically secure 64+ byte key
 2. **HTTPS**: Use HTTPS in production (required for HSTS, secure cookies)
-3. **PostgreSQL**: Use PostgreSQL instead of SQLite for production
+3. **PostgreSQL**: Provision a production PostgreSQL database and user
 4. **Environment Variables**: Set all required environment variables
 5. **CORS Origins**: Configure appropriate CORS origins
 6. **Rate Limiting**: Configure appropriate rate limits
@@ -523,7 +518,7 @@ RUST_LOG=info
 
 ```bash
 # Database
-DATABASE_URL=sqlite:./{{crate_name}}.db
+DATABASE_URL=postgresql://postgres:postgres@localhost:5432/{{crate_name}}
 
 # Session
 SESSION_KEY=dev-session-key-for-local-development-only
@@ -586,9 +581,9 @@ openssl rand -base64 64
 
 Check:
 - `DATABASE_URL` is correctly formatted
-- Database server is running (for PostgreSQL)
-- Database user has correct permissions
-- SQLite file path is writable (for SQLite)
+- PostgreSQL is running and reachable
+- The database exists
+- The database user has correct permissions
 
 ### CORS Errors
 
@@ -605,7 +600,7 @@ Ensure:
 4. **Use environment-specific configurations**
 5. **Enable HSTS in production**
 6. **Configure appropriate CORS origins**
-7. **Use PostgreSQL in production**
+7. **Protect PostgreSQL credentials and use TLS for remote connections**
 8. **Set appropriate rate limits**
 9. **Enable security headers**
 10. **Monitor configuration changes**

@@ -7,7 +7,7 @@ This repository **is** the template. Its sources contain Liquid placeholders and
 ## What you get
 
 - **Modern Stack**: Axum 0.8 with Tokio async runtime
-- **Database**: Toasty ORM with SQLite (zero-setup) or PostgreSQL
+- **Database**: Toasty ORM with PostgreSQL
 - **Authentication**: OAuth sign-in (GitHub, Google, Facebook, selectable at generation), session-based auth, and scoped API tokens
 - **Frontend**: Server-side rendering with Askama, HTMX, and Alpine.js
 - **Security**: Comprehensive middleware (security headers, rate limiting, CSRF, etc.)
@@ -28,8 +28,7 @@ You'll be prompted for the options below (or pass `-d <key>=<value>` to skip pro
 
 | Option | Values | Default | Effect |
 | ------ | ------ | ------- | ------ |
-| `project-name` | any crate-safe name | asked once | Package name, binary name, session cookie (`<crate_name>_session`), default SQLite file (`<crate_name>.db`), PostgreSQL `application_name`, API title, user-agent strings, and the on-page application branding |
-| `database` | `sqlite` / `postgresql` | `sqlite` | `sqlite`: zero-setup file database. `postgresql`: adds the Toasty Postgres driver and a `postgresql://` default `DATABASE_URL`. SQLite stays enabled either way. The test suite uses in-memory SQLite regardless |
+| `project-name` | any crate-safe name | asked once | Package name, binary name, session cookie (`<crate_name>_session`), default PostgreSQL database name, PostgreSQL `application_name`, API title, user-agent strings, and the on-page application branding |
 | `oauth_github` | `true` / `false` | `true` | Compiles in the GitHub OAuth provider, enabled at runtime when `GH_CLIENT_ID`/`GH_CLIENT_SECRET` are set |
 | `oauth_google` | `true` / `false` | `false` | Same for Google (`GOOGLE_CLIENT_ID`/`GOOGLE_CLIENT_SECRET`) |
 | `oauth_facebook` | `true` / `false` | `false` | Same for Facebook (`FACEBOOK_CLIENT_ID`/`FACEBOOK_CLIENT_SECRET`) |
@@ -46,15 +45,11 @@ Non-interactive generation:
 ```bash
 cargo generate --git https://github.com/luizvbo/axum-kickoff \
   --name my-app --silent \
-  -d database=postgresql -d metrics=true -d sentry=true -d jemalloc=true
+  -d metrics=true -d sentry=true -d jemalloc=true
 ```
 
-> **PostgreSQL note**: two migration sets are checked in — `migrations/`
-> (SQLite dialect) and `migrations-postgres/` (PostgreSQL dialect).
-> `database=postgresql` compiles in the Postgres driver, defaults
-> `DATABASE_URL` to Postgres, and ships only the Postgres migration set, so
-> `migrate` works against a real Postgres database out of the box. The test
-> suite is unaffected: it runs on in-memory SQLite.
+> **PostgreSQL note**: PostgreSQL is the only database backend. Generated
+> projects need a PostgreSQL server for development, tests, migrations, and CI.
 
 ## After generation
 

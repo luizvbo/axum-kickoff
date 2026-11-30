@@ -6,10 +6,10 @@ use std::pin::Pin;
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use toasty::sql;
+use toasty::stmt::Value;
 
 use crate::app::App;
 use crate::db::Database;
-use crate::rate_limiter::timestamp_value;
 
 /// Trait that all background jobs must implement.
 ///
@@ -80,11 +80,10 @@ async fn cleanup_old_rate_limit_buckets(
         .unwrap_or(jiff::Timestamp::UNIX_EPOCH);
 
     let mut db = database.db_clone();
-    let placeholder = db.capability().sql_placeholder;
 
-    for sql in build_delete_sqls(placeholder) {
+    for sql in DELETE_SQLS {
         sql::statement(sql)
-            .bind(timestamp_value(placeholder, cutoff))
+            .bind(Value::Timestamp(cutoff))
             .exec(&mut db)
             .await
             .context("Failed to clean up stale rows")?;
@@ -93,29 +92,17 @@ async fn cleanup_old_rate_limit_buckets(
     Ok(())
 }
 
-fn build_delete_sqls(placeholder: Option<toasty::SqlPlaceholder>) -> [&'static str; 4] {
-    match placeholder {
-        Some(toasty::SqlPlaceholder::DollarNumber) => [
-            "DELETE FROM rate_limit_buckets WHERE last_refill < $1",
-            // Dead jobs are never retried — without pruning they would
-            // accumulate forever.
-            "DELETE FROM background_jobs WHERE failed_at < $1",
-            // Revoked/expired tokens are hidden from `list_tokens` anyway;
-            // delete their rows (and the stored hashes) after the retention
-            // window so the table cannot grow without bound.
-            "DELETE FROM api_tokens WHERE revoked = true AND created_at < $1",
-            "DELETE FROM api_tokens WHERE expired_at < $1",
-        ],
-        Some(toasty::SqlPlaceholder::NumberedQuestionMark)
-        | Some(toasty::SqlPlaceholder::QuestionMark) => [
-            "DELETE FROM rate_limit_buckets WHERE last_refill < ?1",
-            "DELETE FROM background_jobs WHERE failed_at < ?1",
-            "DELETE FROM api_tokens WHERE revoked = true AND created_at < ?1",
-            "DELETE FROM api_tokens WHERE expired_at < ?1",
-        ],
-        None => panic!("raw SQL cleanup requires a SQL backend"),
-    }
-}
+const DELETE_SQLS: [&str; 4] = [
+    "DELETE FROM rate_limit_buckets WHERE last_refill < $1",
+    // Dead jobs are never retried — without pruning they would
+    // accumulate forever.
+    "DELETE FROM background_jobs WHERE failed_at < $1",
+    // Revoked/expired tokens are hidden from `list_tokens` anyway;
+    // delete their rows (and the stored hashes) after the retention
+    // window so the table cannot grow without bound.
+    "DELETE FROM api_tokens WHERE revoked = true AND created_at < $1",
+    "DELETE FROM api_tokens WHERE expired_at < $1",
+];
 
 #[cfg(test)]
 mod tests {

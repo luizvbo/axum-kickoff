@@ -9,7 +9,7 @@ This document describes the high-level architecture of {{project-name}}, its des
 ## Design Principles
 
 1. **Single-Crate Architecture**: All code in one crate for simplicity, with internal module organization
-2. **Zero-Setup Development**: SQLite and local filesystem for instant development experience
+2. **Dev/Prod Parity**: PostgreSQL and local filesystem in development, with production-ready defaults
 3. **Production-Ready Patterns**: Battle-tested patterns from crates.io adapted for general use
 4. **Gradual Complexity**: Start simple, upgrade to distributed systems when needed
 5. **Type Safety**: Leverage Rust's type system throughout the stack
@@ -67,7 +67,7 @@ This document describes the high-level architecture of {{project-name}}, its des
          ▼                               ▼
 ┌──────────────────┐          ┌──────────────────┐
 │   Database       │          │    Storage      │
-│  (SQLite/PG)     │          │ (Local/S3)      │
+│  (PostgreSQL)    │          │ (Local/S3)      │
 └──────────────────┘          └──────────────────┘
 ```
 
@@ -126,9 +126,8 @@ The database layer uses Toasty ORM:
 - **Connection Pooling**: Built-in connection pooling
 - **Query Builder**: Type-safe query construction
 
-Supported databases:
-- **SQLite**: Default for development (zero-setup)
-- **PostgreSQL**: Production upgrade path
+Database backend:
+- **PostgreSQL**: Used for development, tests, CI, and production
 
 ### Storage Layer
 
@@ -333,15 +332,15 @@ See [QuickWit Integration](quickwit-integration.md) for details.
 
 Default configuration supports single-instance deployments:
 
-- **In-Memory Rate Limiting**: Fast, no external dependencies
-- **SQLite Database**: Zero-setup, sufficient for moderate load
+- **Database-Backed Rate Limiting**: Shared state without another service
+- **PostgreSQL Database**: Suitable for moderate load with proper indexing
 - **Local Storage**: Simple file uploads
 
 ### Multi-Instance Deployment
 
 For horizontal scaling:
 
-- **PostgreSQL**: Replace SQLite for shared database
+- **PostgreSQL**: Scale the shared database vertically or with managed replicas
 - **Redis Rate Limiting**: Distributed rate limiting
 - **S3 Storage**: Shared file storage
 - **Load Balancer**: Nginx, HAProxy, or cloud LB
@@ -361,7 +360,7 @@ See [Deployment Documentation](DEPLOYMENT.md) for scaling guidance.
 
 - **Ergonomic**: Simple, intuitive API
 - **Type-Safe**: Compile-time query validation
-- **Zero-Setup**: SQLite support for development
+- **PostgreSQL**: Uses the same backend in development and production
 - **Migrations**: Built-in schema management
 
 ### Why HTMX + Alpine.js?
@@ -371,12 +370,12 @@ See [Deployment Documentation](DEPLOYMENT.md) for scaling guidance.
 - **Small Bundle**: Minimal JavaScript overhead
 - **Server-Side Rendering**: Better SEO and performance
 
-### Why SQLite?
+### Why PostgreSQL?
 
-- **Zero-Setup**: No database server required
-- **Fast**: Excellent performance for read-heavy workloads
-- **Reliable**: ACID compliant, battle-tested
-- **Portable**: Single file database
+- **Production-grade concurrency**: Multiple application instances can share one database
+- **Strong consistency**: Transactions and constraints are enforced by the database
+- **Dev/prod parity**: Development, tests, CI, and production use the same backend
+- **Worker support**: Row locking and `SKIP LOCKED` support the background job queue
 
 ## Future Enhancements
 

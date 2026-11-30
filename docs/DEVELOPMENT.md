@@ -8,8 +8,7 @@ This guide covers development workflow, coding standards, and contribution guide
 
 - Rust 1.70 or later
 - Git
-- SQLite (for development)
-- PostgreSQL (optional, for testing with PostgreSQL)
+- PostgreSQL running locally or reachable over the network
 
 ### Setup
 
@@ -24,10 +23,12 @@ This guide covers development workflow, coding standards, and contribution guide
    cargo build
    ```
 
-3. Set up environment:
+3. Set up environment and database:
    ```bash
    cp .env.sample .env
    # Edit .env with your configuration
+   createdb {{crate_name}}  # if it does not exist yet
+   cargo run --bin {{project-name}} -- migrate
    ```
 
 4. Run the server:
@@ -246,15 +247,12 @@ Database models are defined in `src/models/` using Toasty macros. The schema is 
 cargo run --bin {{project-name}} -- migrate migration generate
 ```
 
-Migrations are written into the directory configured by `migration.path` in
-`Toasty.toml`, in the dialect of the database backend chosen at
-project-generation time (`sqlite` → `migrations/`, `postgresql` →
-`migrations-postgres/`). `generate` renders SQL through the connected
-driver, so regenerate against the same backend the app runs.
+Migrations are written as PostgreSQL SQL into the `migrations/` directory
+configured by `migration.path` in `Toasty.toml`. `generate` renders SQL
+through the connected PostgreSQL driver, so regenerate against PostgreSQL.
 
-Tests don't use these files: they create schema via `Db::push_schema()` on
-SQLite temp files (or `TEST_DATABASE_URL`), so they work regardless of the
-chosen backend.
+Tests don't use these files: they create schema via `Db::push_schema()` in a
+per-test PostgreSQL schema.
 
 ### Manual Database Changes
 
@@ -262,7 +260,7 @@ For manual database changes:
 
 1. Update model definitions in `src/models/`
 2. Run Toasty to regenerate
-3. Test with SQLite in-memory database
+3. Run the PostgreSQL-backed test suite
 
 ## Adding New Features
 

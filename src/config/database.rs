@@ -3,7 +3,6 @@
 //! Pulls values from the following environment variables:
 //!
 //! - `DATABASE_URL`: The database connection URL (required in production).
-//!   SQLite format: `sqlite:./path/to/db.sqlite` or `sqlite::memory:`
 //!   PostgreSQL format: `postgresql://user:password@host:port/database`
 //! - `TEST_DATABASE_URL`: Fallback for `DATABASE_URL`, only honored when
 //!   `APP_ENV=test` (optional).
@@ -19,10 +18,8 @@ use url::Url;
 use super::env;
 
 /// Fallback `DATABASE_URL` used when neither `DATABASE_URL` nor
-/// `TEST_DATABASE_URL` is set. Selected at project-generation time: a local
-/// SQLite file for the `sqlite` backend, a conventional localhost DSN for
-/// `postgresql`.
-const DEFAULT_DATABASE_URL: &str = {% if database == "postgresql" %}"postgresql://postgres:postgres@localhost:5432/{{crate_name}}"{% else %}"sqlite:./{{crate_name}}.db"{% endif %};
+/// `TEST_DATABASE_URL` is set outside production.
+const DEFAULT_DATABASE_URL: &str = "postgresql://postgres:postgres@localhost:5432/{{crate_name}}";
 
 pub struct DatabaseConfig {
     pub url: SecretString,
@@ -62,11 +59,6 @@ impl DatabaseConfig {
             .collect();
 
         match url.scheme() {
-            "sqlite" => {
-                if !query.contains_key("busy_timeout") {
-                    query.insert("busy_timeout".to_string(), "5000".to_string());
-                }
-            }
             "postgresql" | "postgres" => {
                 if !query.contains_key("application_name") {
                     let application_name = env::var("DATABASE_APPLICATION_NAME")?
@@ -104,7 +96,7 @@ impl DatabaseConfig {
     }
 
     /// Returns a credential-free description of the resolved connection URL,
-    /// e.g. `postgresql://localhost:5432/mydb` or `sqlite:./dev.db`. Safe to
+    /// e.g. `postgresql://localhost:5432/mydb`. Safe to
     /// include in logs and error messages: userinfo and query parameters
     /// (which may contain credentials) are never included.
     pub fn describe(&self) -> String {
@@ -177,11 +169,17 @@ mod tests {
         let original_test = std::env::var("TEST_DATABASE_URL").ok();
         let original_app_env = std::env::var("APP_ENV").ok();
         std::env::remove_var("DATABASE_URL");
-        std::env::set_var("TEST_DATABASE_URL", "sqlite::memory:");
+        std::env::set_var(
+            "TEST_DATABASE_URL",
+            "postgresql://postgres:postgres@localhost:5432/test_db",
+        );
         std::env::set_var("APP_ENV", "test");
 
         let config = DatabaseConfig::from_environment().expect("Failed to create Database config");
-        assert_eq!(config.url.expose_secret(), "sqlite::memory:");
+        assert_eq!(
+            config.url.expose_secret(),
+            "postgresql://postgres:postgres@localhost:5432/test_db"
+        );
 
         // Restore original values
         if let Some(val) = original_db {
@@ -208,7 +206,10 @@ mod tests {
         let original_test = std::env::var("TEST_DATABASE_URL").ok();
         let original_app_env = std::env::var("APP_ENV").ok();
         std::env::remove_var("DATABASE_URL");
-        std::env::set_var("TEST_DATABASE_URL", "sqlite::memory:");
+        std::env::set_var(
+            "TEST_DATABASE_URL",
+            "postgresql://postgres:postgres@localhost:5432/test_db",
+        );
         std::env::set_var("APP_ENV", "development");
 
         let config = DatabaseConfig::from_environment().expect("Failed to create Database config");
@@ -238,7 +239,10 @@ mod tests {
         let original_db = std::env::var("DATABASE_URL").ok();
         let original_test = std::env::var("TEST_DATABASE_URL").ok();
         std::env::set_var("DATABASE_URL", "postgresql://user:pass@localhost/db");
-        std::env::set_var("TEST_DATABASE_URL", "sqlite::memory:");
+        std::env::set_var(
+            "TEST_DATABASE_URL",
+            "postgresql://postgres:postgres@localhost:5432/test_db",
+        );
 
         let config = DatabaseConfig::from_environment().expect("Failed to create Database config");
         // DATABASE_URL takes precedence in the implementation
@@ -298,7 +302,10 @@ mod tests {
         let original_test = std::env::var("TEST_DATABASE_URL").ok();
         let original_app_env = std::env::var("APP_ENV").ok();
         std::env::remove_var("DATABASE_URL");
-        std::env::set_var("TEST_DATABASE_URL", "sqlite::memory:");
+        std::env::set_var(
+            "TEST_DATABASE_URL",
+            "postgresql://postgres:postgres@localhost:5432/test_db",
+        );
         std::env::remove_var("APP_ENV");
 
         let err = DatabaseConfig::from_environment()
@@ -336,19 +343,6 @@ mod tests {
         assert_eq!(description, "postgresql://db.example.com:5433/app");
         assert!(!description.contains("s3cret"));
         assert!(!description.contains("sslmode"));
-    }
-
-    #[test]
-    fn test_describe_sqlite() {
-        let config = DatabaseConfig {
-            url: "sqlite:./data/app.db".to_string().into(),
-        };
-        assert_eq!(config.describe(), "sqlite:./data/app.db");
-
-        let config = DatabaseConfig {
-            url: "sqlite::memory:".to_string().into(),
-        };
-        assert_eq!(config.describe(), "sqlite::memory:");
     }
 
     #[test]

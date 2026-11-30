@@ -1,7 +1,7 @@
 //! Test application builder
 //!
 //! Adapted from crates.io's TestApp to provide a test-ready application
-//! with in-memory SQLite database and simplified configuration.
+//! with an isolated PostgreSQL test schema and simplified configuration.
 
 use crate::app::{App, AppState};
 use crate::config::AllowedOrigins;
@@ -23,14 +23,14 @@ pub struct TestApp {
     pub state: AppState,
     /// The database connection
     pub db: Database,
-    /// Test database handle (keeps any temp file alive for the test duration)
+    /// Test database handle (drops the test schema at the end of the test)
     pub test_db: TestDatabase,
     /// The application configuration
     pub config: Server,
 }
 
 impl TestApp {
-    /// Create a new test application with an in-memory SQLite database
+    /// Create a new test application with an isolated PostgreSQL schema
     pub async fn new() -> Self {
         let config = Self::test_config();
         Self::with_config(config).await
@@ -38,8 +38,7 @@ impl TestApp {
 
     /// Create a new test application with a custom configuration
     pub async fn with_config(config: Server) -> Self {
-        // Create the test database (SQLite by default, PostgreSQL when
-        // `TEST_DATABASE_URL` is set and the `postgresql` feature is enabled).
+        // Create the test database schema.
         let test_db = TestDatabase::new();
         let db = test_db.connect_and_migrate().await;
 

@@ -10,6 +10,7 @@
 # directly (fmt stays a fixer there).
 #
 # Usage: rendered-check.sh <fmt|deny|machete|check|test>
+# `test` requires PostgreSQL on localhost:5432 or TEST_DATABASE_URL.
 set -eu
 
 check="${1:?usage: rendered-check.sh <fmt|deny|machete|check|test>}"
