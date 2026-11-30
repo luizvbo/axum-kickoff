@@ -157,13 +157,6 @@ clean:
 clean-build:
     cargo clean && cargo build
 
-[doc("Remove the SQLite database file - WARNING: This will delete all data")]
-clean-db:
-    rm -f {{crate_name}}.db
-
-[doc("Full cleanup (build artifacts + database)")]
-clean-all: clean clean-db
-
 # ============================================================================
 # Utility Commands
 # ============================================================================

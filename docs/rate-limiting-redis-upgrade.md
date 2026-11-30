@@ -2,7 +2,7 @@
 
 ## Overview
 
-The current rate limiting implementation uses SQLite for persistence, which works well for single-instance deployments. For distributed systems with multiple application instances, Redis is recommended for better performance and consistency.
+The current rate limiting implementation uses PostgreSQL for persistence and is already shared by application instances. Redis can still be useful for very high-throughput systems that need lower-latency rate limit checks or a dedicated distributed cache.
 
 ## When to Upgrade to Redis
 
@@ -115,7 +115,7 @@ pub struct RateLimitConfig {
 
 #[derive(Debug, Clone)]
 pub enum RateLimitBackend {
-    Sqlite,
+    PostgreSQL,
     Redis,
 }
 ```
@@ -128,7 +128,7 @@ Modify `src/app.rs` to support both backends:
 impl App {
     pub async fn new(config: config::Server, database: Database) -> Result<Self, anyhow::Error> {
         let rate_limiter = match config.rate_limit.backend {
-            RateLimitBackend::Sqlite => {
+            RateLimitBackend::PostgreSQL => {
                 RateLimiter::new(config.rate_limit.config, database.clone())
             }
             RateLimitBackend::Redis => {
@@ -145,28 +145,28 @@ impl App {
 ### 5. Migration Strategy
 
 **Phase 1: Dual-Write**
-- Continue using SQLite for rate limiting
+- Continue using PostgreSQL for rate limiting
 - Add Redis as a secondary backend
 - Write rate limit data to both systems
 - Monitor for consistency
 
 **Phase 2: Read-Through**
-- Read from Redis first, fall back to SQLite
+- Read from Redis first, fall back to PostgreSQL
 - Continue writing to both systems
 - Gradually increase Redis traffic
 
 **Phase 3: Redis-Only**
 - Switch to Redis-only operations
-- Keep SQLite as backup for 1-2 weeks
-- Remove SQLite rate limiting after validation
+- Keep PostgreSQL as backup for 1-2 weeks
+- Remove PostgreSQL rate limiting after validation
 
 ## Performance Comparison
 
-| Metric | SQLite | Redis |
+| Metric | PostgreSQL | Redis |
 |--------|--------|-------|
 | Latency | 1-5ms | <1ms |
 | Throughput | ~5K req/s | ~50K req/s |
-| Scalability | Single instance | Distributed |
+| Scalability | Shared database | Distributed cache |
 | Persistence | Disk | Memory (with persistence) |
 | Cost | Free | Requires Redis instance |
 
@@ -202,8 +202,8 @@ Monitor these Redis metrics:
 ## Rollback Plan
 
 If Redis causes issues:
-1. Switch configuration back to SQLite backend
-2. No data loss - SQLite remains as source of truth
+1. Switch configuration back to PostgreSQL backend
+2. No data loss - PostgreSQL remains as source of truth
 3. Graceful degradation without downtime
 
 ## Cost Considerations

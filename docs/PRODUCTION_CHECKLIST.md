@@ -26,7 +26,7 @@ Use this checklist when deploying {{project-name}} to production.
 - [ ] Test cookie behavior in different browsers
 
 ### Database Security
-- [ ] Use PostgreSQL in production (not SQLite)
+- [ ] Use a dedicated production PostgreSQL database
 - [ ] Create a dedicated database user with minimal permissions
 - [ ] Enable database SSL connections
 - [ ] Use strong database password
@@ -83,12 +83,12 @@ re-check after each `cargo update`:
   a warning by `cargo deny`/`cargo audit`. Resolution requires a `toasty`
   release that bumps `lru`.
 - `mysql_async` 0.37.0: yanked from crates.io. It is present in the
-  lockfile via `toasty-driver-mysql`, but no database option in this
-  template enables the MySQL driver, so the crate is never compiled into
+  lockfile via `toasty-driver-mysql`, but this
+  template never enables the MySQL driver, so the crate is never compiled into
   the binary. The warning can be treated as cosmetic.
-{% if database == "postgresql" %}- `rustls-pemfile` 2.2.0: RUSTSEC-2025-0134 (unmaintained, not a known
+- `rustls-pemfile` 2.2.0: RUSTSEC-2025-0134 (unmaintained, not a known
   vulnerability). Transitive via `toasty-driver-postgresql`, which is only
-  included because this project was generated with `database=postgresql`.
+  included because PostgreSQL is the database backend.
   There is no safe upgrade: `toasty` must first migrate to the PEM support
   in `rustls-pki-types`. Until then, `cargo deny check` fails on it. If you
   accept the risk of an unmaintained parser wrapper, silence it in
@@ -102,7 +102,6 @@ re-check after each `cargo update`:
       "RUSTSEC-2025-0134",
   ]
   ```
-{% endif %}
 
 ## Infrastructure
 
@@ -263,7 +262,7 @@ re-check after each `cargo update`:
 ## Common Pitfalls
 
 ### Don't
-- Use SQLite in production
+- Use the development database or credentials in production
 - Commit `.env` to version control
 - Use development session key in production
 - Forget to set up HTTPS
@@ -272,7 +271,7 @@ re-check after each `cargo update`:
 - Forget database backups
 
 ### Do
-- Use PostgreSQL in production
+- Use a dedicated production PostgreSQL database and user
 - Use environment variable manager
 - Generate secure session key
 - Enable HTTPS

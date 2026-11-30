@@ -60,7 +60,7 @@ That indirection is what lets the two files coexist under one name.
 
 `{{crate_name}}` (the snake_case form) lands in `use`
 paths, the session cookie name (`<crate_name>_session` in
-`src/middleware/session.rs`), the default SQLite file name, the Postgres
+`src/middleware/session.rs`), the default PostgreSQL database name and
 `application_name`, and `src/tests/snapshots/` **file names**: insta derives
 snapshot names from the crate name, so a literal `{{crate_name}}__...snap`
 filename is renamed during generation.
@@ -147,32 +147,25 @@ this checkout.
   have no Cargo features today, so there is nothing to conditionally render.
   Feature-gate them first before offering include/exclude options.
 
-## Two migration sets
+## PostgreSQL migration set
 
-Migration SQL is dialect-specific, so the template ships one set per backend:
+Migration SQL is PostgreSQL-specific and lives in `migrations/`, with the
+usual Toasty layout (`migrations/*.sql`, `snapshots/*.toml`, `history.toml`).
+`Toasty.toml` points `migration.path` at that directory unconditionally.
 
-- `migrations/` — SQLite (the `sqlite` render)
-- `migrations-postgres/` — PostgreSQL (the `postgresql` render)
+Tests never touch these files: `src/tests/test_db.rs` calls
+`Db::push_schema()`, which creates tables inside each test's isolated
+PostgreSQL schema.
 
-`cargo-generate.toml` ignores the unused set per render, and `Toasty.toml`
-renders `migration.path` to point at the kept one. Both dirs have the same
-layout (`migrations/*.sql`, `snapshots/*.toml`, `history.toml`).
-
-Tests never touch these files: `src/tests/test_db.rs` and the rate-limiter
-test helper call `Db::push_schema()`, which creates tables through the
-connected driver — dialect-agnostic, so tests run on SQLite temp files even
-in `postgresql` renders.
-
-When the schema in `src/models/` changes, regenerate **both** sets. For
-each dialect: render a scratch project with the matching `database` choice,
-wipe its migration dir, run `migrate migration generate` against a matching
-`DATABASE_URL` (the database may be empty — `generate` only needs the driver
-to render DDL), then copy the generated dir over the corresponding set here:
+When the schema in `src/models/` changes, regenerate the set: render a
+scratch project, wipe its migration dir, run `migrate migration generate`
+against a PostgreSQL `DATABASE_URL` (the database may be empty — `generate`
+only needs the driver to render DDL), then copy the generated dir over
+`migrations/` here:
 
 ```bash
-cargo generate --path . --name tmpgen --destination /tmp --vcs none \
-    -d database=postgresql   # or sqlite
+cargo generate --path . --name tmpgen --destination /tmp --vcs none
 cd /tmp/tmpgen && rm -rf migrations \
     && DATABASE_URL="postgresql://…" cargo run -- migrate migration generate
-# copy /tmp/tmpgen/migrations/ over migrations-postgres/ (or migrations/)
+# copy /tmp/tmpgen/migrations/ over migrations/
 ```

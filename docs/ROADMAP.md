@@ -21,14 +21,14 @@ The roadmap follows these principles:
 ### Implemented ✅
 
 - **Core Infrastructure**: Axum server with Tokio runtime
-- **Database**: Toasty ORM with SQLite support
+- **Database**: Toasty ORM with PostgreSQL
 - **Authentication**: OAuth sign-in (GitHub, Google, Facebook, selectable at generation), session management, API tokens
 - **Middleware Stack**: Security headers, CORS, rate limiting, logging
 - **Storage**: Local filesystem storage abstraction
 - **Testing**: Integration test infrastructure with snapshot testing
 - **Configuration**: Environment-based configuration
 - **Error Handling**: Structured error handling with AppError
-- **Rate Limiting**: Database-backed token bucket algorithm (SQLite/PostgreSQL), applied to sensitive routes
+- **Rate Limiting**: PostgreSQL-backed token bucket algorithm, applied to sensitive routes
 - **Background Worker**: Database-backed job queue with retries (`src/worker/`)
 - **OpenAPI**: Auto-generated API documentation via utoipa (`/swagger-ui`)
 
@@ -368,7 +368,6 @@ These components have cost-conscious alternatives in {{project-name}}:
 - **Separate frontend**: Use HTMX + Alpine.js instead of SvelteKit
 - **Complex background job system**: Use simple database-backed queue instead of SQS
 - **S3-only storage**: Support local filesystem for development/testing
-- **PostgreSQL-specific features**: Use SQLite-compatible alternatives where possible
 
 ## Implementation Timeline
 

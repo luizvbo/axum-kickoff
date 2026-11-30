@@ -3,9 +3,7 @@
 //! The runner polls `background_jobs` for due jobs and claims them with a
 //! *lease*: the row's `locked_until`/`locked_by` columns record which worker
 //! instance owns the job and until when. The job executes outside the
-//! claiming transaction so it is free to perform its own database writes —
-//! important on SQLite, where holding a write transaction open for a
-//! long-running job would stall every other writer.
+//! claiming transaction so it is free to perform its own database writes.
 //!
 //! If the worker crashes mid-job, the lease expires and the row becomes
 //! claimable again on the next poll. Because a job may therefore run more
@@ -24,7 +22,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use toasty::db::{SqlPlaceholder, Transaction};
+use toasty::db::Transaction;
 use toasty::sql;
 use toasty::stmt::Value;
 use toasty_core::stmt::ValueRecord;
@@ -33,7 +31,6 @@ use tracing::{error, info};
 use uuid::Uuid;
 
 use crate::app::App;
-use crate::rate_limiter::timestamp_value;
 use crate::worker::jobs::CleanupJob;
 use crate::worker::Job;
 
@@ -61,32 +58,15 @@ const PG_RESERVE_SELECT_SQL: &str = r#"
 const PG_RESERVE_UPDATE_SQL: &str =
     "UPDATE background_jobs SET locked_until = $1, locked_by = $2 WHERE id = $3";
 
-const SQLITE_RESERVE_SQL: &str = r#"
-    UPDATE background_jobs
-    SET locked_until = ?1, locked_by = ?2
-    WHERE id = (
-        SELECT id FROM background_jobs
-        WHERE queue = ?3
-          AND failed_at IS NULL
-          AND (locked_until < ?4 OR (locked_until IS NULL AND run_at <= ?4))
-        ORDER BY priority DESC, run_at ASC, created_at ASC
-        LIMIT 1
-    )
-    RETURNING id, job_type, data, retries
-"#;
-
 // Finalization statements are guarded by `locked_by`: if this worker's lease
 // expired while the job was still running and another worker has since
 // reclaimed the row, the update affects zero rows instead of clobbering the
 // new claim.
 const PG_DELETE_SQL: &str = "DELETE FROM background_jobs WHERE id = $1 AND locked_by = $2";
-const SQLITE_DELETE_SQL: &str = "DELETE FROM background_jobs WHERE id = ?1 AND locked_by = ?2";
 
 const PG_RETRY_SQL: &str = "UPDATE background_jobs SET retries = retries + 1, run_at = $1, locked_until = NULL, locked_by = NULL WHERE id = $2 AND locked_by = $3";
-const SQLITE_RETRY_SQL: &str = "UPDATE background_jobs SET retries = retries + 1, run_at = ?1, locked_until = NULL, locked_by = NULL WHERE id = ?2 AND locked_by = ?3";
 
 const PG_DEAD_SQL: &str = "UPDATE background_jobs SET retries = retries + 1, failed_at = $1, locked_until = NULL, locked_by = NULL WHERE id = $2 AND locked_by = $3";
-const SQLITE_DEAD_SQL: &str = "UPDATE background_jobs SET retries = retries + 1, failed_at = ?1, locked_until = NULL, locked_by = NULL WHERE id = ?2 AND locked_by = ?3";
 
 /// Default duration a claimed job stays invisible to other workers. Long
 /// enough for real jobs to finish, short enough that a crashed worker's jobs
@@ -326,16 +306,10 @@ impl Runner {
     /// so the caller attempts the enqueue anyway.
     async fn cleanup_job_pending(&self) -> bool {
         let mut db = self.app.database.db_clone();
-        let sql = match db.capability().sql_placeholder {
-            Some(SqlPlaceholder::DollarNumber) => {
-                "SELECT 1 FROM background_jobs WHERE queue = $1 AND job_type = $2 AND failed_at IS NULL LIMIT 1"
-            }
-            _ => {
-                "SELECT 1 FROM background_jobs WHERE queue = ?1 AND job_type = ?2 AND failed_at IS NULL LIMIT 1"
-            }
-        };
 
-        match sql::query(sql)
+        match sql::query(
+            "SELECT 1 FROM background_jobs WHERE queue = $1 AND job_type = $2 AND failed_at IS NULL LIMIT 1",
+        )
             .bind(&self.queue)
             .bind(CleanupJob::NAME)
             .exec(&mut db)
@@ -355,7 +329,6 @@ impl Runner {
     /// when the queue is empty.
     pub async fn run_once(&mut self) -> anyhow::Result<bool> {
         let mut db = self.app.database.db_clone();
-        let placeholder = db.capability().sql_placeholder;
         let now = jiff::Timestamp::now();
         let lease_until = now
             .checked_add(
@@ -365,19 +338,13 @@ impl Runner {
             .unwrap_or(jiff::Timestamp::MAX);
 
         // Claim the next due job by writing this worker's lease.
-        let mut reserve_tx = if placeholder == Some(SqlPlaceholder::NumberedQuestionMark) {
-            db.transaction_builder()
-                .mode(toasty_core::driver::operation::TransactionMode::Immediate)
-                .begin()
-                .await
-        } else {
-            db.transaction().await
-        }
-        .context("Failed to start worker reservation transaction")?;
+        let mut reserve_tx = db
+            .transaction()
+            .await
+            .context("Failed to start worker reservation transaction")?;
 
         let job = match reserve_next(
             &mut reserve_tx,
-            placeholder,
             &self.queue,
             now,
             lease_until,
@@ -427,7 +394,7 @@ impl Runner {
 
         match result {
             Ok(()) => {
-                delete_job(&mut finalize_tx, placeholder, job.id, &self.worker_id)
+                delete_job(&mut finalize_tx, job.id, &self.worker_id)
                     .await
                     .context("Failed to delete completed job")?;
                 finalize_tx
@@ -438,7 +405,7 @@ impl Runner {
             }
             Err(e) => {
                 if job.retries + 1 >= self.max_retries {
-                    mark_job_dead(&mut finalize_tx, placeholder, job.id, &self.worker_id)
+                    mark_job_dead(&mut finalize_tx, job.id, &self.worker_id)
                         .await
                         .context("Failed to mark exhausted job as dead")?;
                     finalize_tx
@@ -458,15 +425,9 @@ impl Runner {
                     // its computed delay would otherwise get a `run_at` in the
                     // past and retry in a hot loop.
                     let next_run = compute_retry_time(jiff::Timestamp::now(), job.retries);
-                    update_job(
-                        &mut finalize_tx,
-                        placeholder,
-                        job.id,
-                        &self.worker_id,
-                        next_run,
-                    )
-                    .await
-                    .context("Failed to reschedule failed job")?;
+                    update_job(&mut finalize_tx, job.id, &self.worker_id, next_run)
+                        .await
+                        .context("Failed to reschedule failed job")?;
                     finalize_tx
                         .commit()
                         .await
@@ -511,62 +472,35 @@ impl<J: Job> JobHandler for JobHandlerImpl<J> {
 
 async fn reserve_next(
     tx: &mut Transaction<'_>,
-    placeholder: Option<SqlPlaceholder>,
     queue: &str,
     now: jiff::Timestamp,
     lease_until: jiff::Timestamp,
     worker_id: &str,
 ) -> anyhow::Result<Option<ClaimedJob>> {
-    let lease_value = timestamp_value(placeholder, lease_until);
-    let now_value = timestamp_value(placeholder, now);
+    let rows = sql::query(PG_RESERVE_SELECT_SQL)
+        .bind(queue)
+        .bind(Value::Timestamp(now))
+        .exec(tx)
+        .await
+        .context("Failed to select next job")?;
 
-    match placeholder {
-        Some(SqlPlaceholder::DollarNumber) => {
-            let rows = sql::query(PG_RESERVE_SELECT_SQL)
-                .bind(queue)
-                .bind(now_value)
-                .exec(tx)
-                .await
-                .context("Failed to select next job")?;
+    let record = match rows.into_iter().next() {
+        None => return Ok(None),
+        Some(Value::Record(record)) => record,
+        Some(other) => anyhow::bail!("Expected record row, got {other:?}"),
+    };
 
-            let record = match rows.into_iter().next() {
-                None => return Ok(None),
-                Some(Value::Record(record)) => record,
-                Some(other) => anyhow::bail!("Expected record row, got {other:?}"),
-            };
+    let job = parse_record(record)?;
 
-            let job = parse_record(record)?;
+    sql::statement(PG_RESERVE_UPDATE_SQL)
+        .bind(Value::Timestamp(lease_until))
+        .bind(worker_id)
+        .bind(job.id)
+        .exec(tx)
+        .await
+        .context("Failed to reserve next job")?;
 
-            sql::statement(PG_RESERVE_UPDATE_SQL)
-                .bind(lease_value)
-                .bind(worker_id)
-                .bind(job.id)
-                .exec(tx)
-                .await
-                .context("Failed to reserve next job")?;
-
-            Ok(Some(job))
-        }
-        Some(SqlPlaceholder::NumberedQuestionMark) | Some(SqlPlaceholder::QuestionMark) => {
-            let rows = sql::query(SQLITE_RESERVE_SQL)
-                .bind(lease_value)
-                .bind(worker_id)
-                .bind(queue)
-                .bind(now_value)
-                .exec(tx)
-                .await
-                .context("Failed to reserve next job")?;
-
-            let record = match rows.into_iter().next() {
-                None => return Ok(None),
-                Some(Value::Record(record)) => record,
-                Some(other) => anyhow::bail!("Expected record row, got {other:?}"),
-            };
-
-            Ok(Some(parse_record(record)?))
-        }
-        None => anyhow::bail!("raw SQL worker requires a SQL backend"),
-    }
+    Ok(Some(job))
 }
 
 fn parse_record(record: ValueRecord) -> anyhow::Result<ClaimedJob> {
@@ -596,21 +530,8 @@ fn parse_record(record: ValueRecord) -> anyhow::Result<ClaimedJob> {
     })
 }
 
-async fn delete_job(
-    tx: &mut Transaction<'_>,
-    placeholder: Option<SqlPlaceholder>,
-    id: u64,
-    worker_id: &str,
-) -> anyhow::Result<()> {
-    let sql = match placeholder {
-        Some(SqlPlaceholder::DollarNumber) => PG_DELETE_SQL,
-        Some(SqlPlaceholder::NumberedQuestionMark) | Some(SqlPlaceholder::QuestionMark) => {
-            SQLITE_DELETE_SQL
-        }
-        None => anyhow::bail!("raw SQL worker requires a SQL backend"),
-    };
-
-    sql::statement(sql)
+async fn delete_job(tx: &mut Transaction<'_>, id: u64, worker_id: &str) -> anyhow::Result<()> {
+    sql::statement(PG_DELETE_SQL)
         .bind(id)
         .bind(worker_id)
         .exec(tx)
@@ -621,21 +542,12 @@ async fn delete_job(
 
 async fn update_job(
     tx: &mut Transaction<'_>,
-    placeholder: Option<SqlPlaceholder>,
     id: u64,
     worker_id: &str,
     next_run: jiff::Timestamp,
 ) -> anyhow::Result<()> {
-    let sql = match placeholder {
-        Some(SqlPlaceholder::DollarNumber) => PG_RETRY_SQL,
-        Some(SqlPlaceholder::NumberedQuestionMark) | Some(SqlPlaceholder::QuestionMark) => {
-            SQLITE_RETRY_SQL
-        }
-        None => anyhow::bail!("raw SQL worker requires a SQL backend"),
-    };
-
-    sql::statement(sql)
-        .bind(timestamp_value(placeholder, next_run))
+    sql::statement(PG_RETRY_SQL)
+        .bind(Value::Timestamp(next_run))
         .bind(id)
         .bind(worker_id)
         .exec(tx)
@@ -644,22 +556,9 @@ async fn update_job(
     Ok(())
 }
 
-async fn mark_job_dead(
-    tx: &mut Transaction<'_>,
-    placeholder: Option<SqlPlaceholder>,
-    id: u64,
-    worker_id: &str,
-) -> anyhow::Result<()> {
-    let sql = match placeholder {
-        Some(SqlPlaceholder::DollarNumber) => PG_DEAD_SQL,
-        Some(SqlPlaceholder::NumberedQuestionMark) | Some(SqlPlaceholder::QuestionMark) => {
-            SQLITE_DEAD_SQL
-        }
-        None => anyhow::bail!("raw SQL worker requires a SQL backend"),
-    };
-
-    sql::statement(sql)
-        .bind(timestamp_value(placeholder, jiff::Timestamp::now()))
+async fn mark_job_dead(tx: &mut Transaction<'_>, id: u64, worker_id: &str) -> anyhow::Result<()> {
+    sql::statement(PG_DEAD_SQL)
+        .bind(Value::Timestamp(jiff::Timestamp::now()))
         .bind(id)
         .bind(worker_id)
         .exec(tx)

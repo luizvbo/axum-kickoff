@@ -8,7 +8,7 @@ A production-ready Rust web application built on [Axum](https://github.com/tokio
 ## Features
 
 - **Modern Stack**: Axum 0.8 with Tokio async runtime
-- **Database**: Toasty ORM with SQLite (zero-setup) or PostgreSQL
+- **Database**: Toasty ORM with PostgreSQL
 - **Authentication**: OAuth sign-in (GitHub, Google, Facebook, selectable at generation), session-based auth, and scoped API tokens
 - **Frontend**: Server-side rendering with Askama, HTMX, and Alpine.js
 - **Security**: Comprehensive middleware (security headers, rate limiting, CSRF, etc.)
@@ -23,6 +23,7 @@ A production-ready Rust web application built on [Axum](https://github.com/tokio
 ### Prerequisites
 
 - Rust (see `rust-toolchain.toml` for pinned version)
+- PostgreSQL running locally or reachable through `DATABASE_URL`/`TEST_DATABASE_URL`
 - [just](https://github.com/casey/just) (for running setup and other commands)
 - Node.js and npm (for vendoring frontend dependencies)
 
@@ -42,11 +43,16 @@ cp .env.sample .env
 # For local development also keep APP_ENV=development (the default when unset
 # is production, which enables Secure cookies, JSON logs, and disables /debug)
 
+# Create the local development database if it does not exist yet
+createdb {{crate_name}}
+
+# Apply migrations
+cargo run --bin {{project-name}} -- migrate
+
 # Run the server
 cargo run --bin {{project-name}} -- server
 
-# In another terminal: apply migrations and run the background worker
-cargo run --bin {{project-name}} -- migrate
+# In another terminal: run the background worker
 cargo run --bin {{project-name}} -- background-worker
 ```
 
@@ -65,7 +71,7 @@ PORT=8888
 DOMAIN_NAME=localhost
 
 # Database
-DATABASE_URL=sqlite:./{{crate_name}}.db
+DATABASE_URL=postgresql://postgres:postgres@localhost:5432/{{crate_name}}
 
 # Session
 SESSION_KEY=your-secret-key-min-64-bytes
@@ -137,7 +143,8 @@ See [Configuration Documentation](docs/CONFIGURATION.md) for all available optio
 ### Running Tests
 
 ```bash
-# Run all tests
+# Run all tests (requires PostgreSQL; TEST_DATABASE_URL defaults to
+# postgresql://postgres:postgres@localhost:5432/postgres)
 cargo test
 
 # Accept snapshot changes
@@ -159,7 +166,7 @@ cargo run --bin {{project-name}} -- migrate migration generate
 {{project-name}} is designed with these principles:
 
 1. **Simplicity First**: Single-crate architecture with clear module organization
-2. **Zero-Setup Development**: SQLite and local filesystem for instant start
+2. **Simple Development**: PostgreSQL and local filesystem with minimal moving parts
 3. **Production-Ready Patterns**: Based on crates.io's battle-tested implementation
 4. **Cost-Conscious**: Self-hostable with minimal external dependencies
 5. **Gradual Complexity**: Start simple, upgrade features as needed

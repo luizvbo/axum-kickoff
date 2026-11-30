@@ -1,7 +1,7 @@
 //! Database-backed rate limiter using token bucket algorithm
 //!
-//! This rate limiter persists bucket state in the configured database (Toasty/SQLite
-//! by default, PostgreSQL in production). Each request consumes one token from the
+//! This rate limiter persists bucket state in the configured PostgreSQL database.
+//! Each request consumes one token from the
 //! bucket identified by the action and the bucket key (authenticated user ID or IP
 //! address). Tokens refill over time at the configured rate.
 //!
@@ -9,8 +9,8 @@
 //!
 //! This is a single-database token bucket implementation. It is persistent across
 //! restarts and shared by all instances connecting to the same database. The token
-//! take is performed as a single atomic SQL statement (upsert for SQLite and
-//! PostgreSQL) so concurrent requests for the same bucket cannot overspend.
+//! take is performed as a single atomic PostgreSQL upsert, so concurrent
+//! requests for the same bucket cannot overspend.
 //!
 //! # Example Usage
 //!
@@ -43,7 +43,6 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use toasty::db::{Capability, SqlPlaceholder};
 use toasty::sql;
 use toasty::stmt::Value;
 
@@ -190,16 +189,13 @@ impl RateLimiter {
         let rate = config.rate.as_secs_f64();
 
         let mut db = self.database.db_clone();
-        let capability = db.capability();
 
-        let sql = build_take_sql(capability);
-
-        let query = sql::query(sql)
+        let query = sql::query(POSTGRES_TAKE_SQL)
             .bind(&bucket_key)
             .bind(action.as_str())
             .bind(bucket_id)
             .bind(initial_tokens)
-            .bind(timestamp_value(capability.sql_placeholder, now))
+            .bind(Value::Timestamp(now))
             .bind(rate)
             .bind(config.burst);
 
@@ -270,36 +266,6 @@ impl RateLimiter {
     }
 }
 
-fn build_take_sql(capability: &Capability) -> &'static str {
-    match capability.sql_placeholder {
-        Some(SqlPlaceholder::DollarNumber) => POSTGRES_TAKE_SQL,
-        Some(SqlPlaceholder::NumberedQuestionMark) | Some(SqlPlaceholder::QuestionMark) => {
-            SQLITE_TAKE_SQL
-        }
-        None => panic!("raw SQL rate limiting requires a SQL backend"),
-    }
-}
-
-pub(crate) fn timestamp_value(placeholder: Option<SqlPlaceholder>, ts: jiff::Timestamp) -> Value {
-    match placeholder {
-        Some(SqlPlaceholder::NumberedQuestionMark) | Some(SqlPlaceholder::QuestionMark) => {
-            Value::String(timestamp_storage_text(ts))
-        }
-        _ => Value::Timestamp(ts),
-    }
-}
-
-pub(crate) fn timestamp_storage_text(ts: jiff::Timestamp) -> String {
-    let rounded = ts
-        .round(
-            jiff::TimestampRound::new()
-                .smallest(jiff::Unit::Microsecond)
-                .mode(jiff::RoundMode::Trunc),
-        )
-        .unwrap_or(ts);
-    format!("{:.6}", rounded)
-}
-
 // `last_refill` semantics: the timestamp from which the current `tokens`
 // count was computed. It must only advance when whole tokens actually
 // refilled — resetting it to `now` on a spend with zero refill would discard
@@ -318,27 +284,6 @@ const POSTGRES_TAKE_SQL: &str = r#"
     last_refill = CASE
         WHEN GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (EXCLUDED.last_refill - b.last_refill)) / $6)::bigint) >= 1
         THEN b.last_refill + (GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (EXCLUDED.last_refill - b.last_refill)) / $6)::bigint) * $6) * INTERVAL '1 second'
-        ELSE b.last_refill
-    END
-    RETURNING tokens
-"#;
-
-// The +0.002s epsilon absorbs rounding loss: strftime's %f writes
-// last_refill at millisecond precision and julianday math has ~100us of
-// float error, so a request landing exactly on a refill boundary would
-// otherwise measure elapsed just under `rate` and miss the refill.
-const SQLITE_TAKE_SQL: &str = r#"
-    INSERT INTO rate_limit_buckets AS b (bucket_key, action, bucket_id, tokens, last_refill)
-    VALUES (?1, ?2, ?3, ?4, ?5)
-    ON CONFLICT (bucket_key) DO UPDATE
-    SET tokens = CASE
-        WHEN MAX(0, b.tokens) + MAX(0, CAST((((julianday(EXCLUDED.last_refill) - julianday(b.last_refill)) * 86400 + 0.002) / ?6) AS INTEGER)) >= 1
-        THEN MIN(MAX(0, b.tokens) + MAX(0, CAST((((julianday(EXCLUDED.last_refill) - julianday(b.last_refill)) * 86400 + 0.002) / ?6) AS INTEGER)), ?7) - 1
-        ELSE -1
-    END,
-    last_refill = CASE
-        WHEN MAX(0, CAST((((julianday(EXCLUDED.last_refill) - julianday(b.last_refill)) * 86400 + 0.002) / ?6) AS INTEGER)) >= 1
-        THEN strftime('%Y-%m-%dT%H:%M:%fZ', b.last_refill, printf('%+f seconds', MAX(0, CAST((((julianday(EXCLUDED.last_refill) - julianday(b.last_refill)) * 86400 + 0.002) / ?6) AS INTEGER)) * ?6))
         ELSE b.last_refill
     END
     RETURNING tokens
@@ -382,10 +327,9 @@ impl std::error::Error for RateLimitError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::DatabaseConfig;
     use crate::db::Database;
+    use crate::tests::test_db::TestDatabase;
     use std::sync::{Arc, Mutex};
-    use tempfile::NamedTempFile;
 
     #[derive(Clone)]
     struct TestClock {
@@ -424,20 +368,10 @@ mod tests {
         )
     }
 
-    async fn test_database() -> (NamedTempFile, Database) {
-        let db_file = NamedTempFile::new().expect("Failed to create temp database file");
-        let db_url = format!("sqlite:{}", db_file.path().display());
-        let database = Database::from_config(&DatabaseConfig { url: db_url.into() })
-            .await
-            .expect("Failed to create test database");
-        // `push_schema` (not `migrate`): the checked-in migration set is
-        // generated for the app backend only, and tests run on SQLite.
-        database
-            .db_clone()
-            .push_schema()
-            .await
-            .expect("Failed to create test database schema");
-        (db_file, database)
+    async fn test_database() -> (TestDatabase, Database) {
+        let test_db = TestDatabase::new();
+        let database = test_db.connect_and_migrate().await;
+        (test_db, database)
     }
 
     #[tokio::test]
@@ -451,7 +385,7 @@ mod tests {
             },
         );
 
-        let (_db_file, database) = test_database().await;
+        let (_test_db, database) = test_database().await;
         let clock = TestClock::new();
         let rate_limiter = rate_limiter_with_clock(config, database, &clock);
         let ip = "127.0.0.1".parse().unwrap();
@@ -480,7 +414,7 @@ mod tests {
             },
         );
 
-        let (_db_file, database) = test_database().await;
+        let (_test_db, database) = test_database().await;
         let clock = TestClock::new();
         let rate_limiter = rate_limiter_with_clock(config, database, &clock);
         let ip = "127.0.0.1".parse().unwrap();
@@ -515,7 +449,7 @@ mod tests {
             },
         );
 
-        let (_db_file, database) = test_database().await;
+        let (_test_db, database) = test_database().await;
         let clock = TestClock::new();
         let rate_limiter = rate_limiter_with_clock(config, database, &clock);
         let ip1 = "127.0.0.1".parse().unwrap();
@@ -560,7 +494,7 @@ mod tests {
             },
         );
 
-        let (_db_file, database) = test_database().await;
+        let (_test_db, database) = test_database().await;
         let clock = TestClock::new();
         let rate_limiter = rate_limiter_with_clock(config, database, &clock);
         let ip = "127.0.0.1".parse().unwrap();
@@ -599,7 +533,7 @@ mod tests {
             },
         );
 
-        let (_db_file, database) = test_database().await;
+        let (_test_db, database) = test_database().await;
         let clock = TestClock::new();
         let rate_limiter = rate_limiter_with_clock(config, database, &clock);
         let ip = "127.0.0.1".parse().unwrap();
@@ -639,7 +573,7 @@ mod tests {
             },
         );
 
-        let (_db_file, database) = test_database().await;
+        let (_test_db, database) = test_database().await;
         let clock = TestClock::new();
         let rate_limiter = Arc::new(rate_limiter_with_clock(config, database, &clock));
         let ip = "127.0.0.1".parse().unwrap();
@@ -679,7 +613,7 @@ mod tests {
             },
         );
 
-        let (_db_file, database) = test_database().await;
+        let (_test_db, database) = test_database().await;
         let clock = TestClock::new();
         let rate_limiter = rate_limiter_with_clock(config, database, &clock);
         let ip = "127.0.0.1".parse().unwrap();
@@ -720,7 +654,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_default_config() {
-        let (_db_file, database) = test_database().await;
+        let (_test_db, database) = test_database().await;
         let clock = TestClock::new();
         let rate_limiter = rate_limiter_with_clock(HashMap::new(), database, &clock);
         let ip = "127.0.0.1".parse().unwrap();
