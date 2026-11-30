@@ -30,7 +30,7 @@ Create a handler function in `src/controllers/your_controller.rs` (or add to an 
 use axum::extract::State;
 use crate::app::AppState;
 use crate::util::errors::AppResult;
-use crate::templates::HtmlTemplate;
+use crate::router::HtmlTemplate;
 
 pub async fn about_page(
     State(state): State<AppState>,
@@ -134,7 +134,7 @@ pub struct AboutTemplate {
 Start the server and visit your new page:
 
 ```bash
-cargo run --bin {{project-name}} -- server
+cargo run -- server
 ```
 
 Navigate to `http://localhost:8888/about` in your browser.

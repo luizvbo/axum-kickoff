@@ -29,6 +29,32 @@ pub struct ContactForm {
     pub message: String,
 }
 
+impl ContactForm {
+    fn validate(&self) -> Vec<String> {
+        let mut errors = Vec::new();
+
+        if self.name.trim().is_empty() {
+            errors.push("Name is required".to_string());
+        } else if self.name.len() < 2 {
+            errors.push("Name must be at least 2 characters".to_string());
+        }
+
+        if self.email.trim().is_empty() {
+            errors.push("Email is required".to_string());
+        } else if !self.email.contains('@') {
+            errors.push("Email must be valid".to_string());
+        }
+
+        if self.message.trim().is_empty() {
+            errors.push("Message is required".to_string());
+        } else if self.message.len() < 10 {
+            errors.push("Message must be at least 10 characters".to_string());
+        }
+
+        errors
+    }
+}
+
 /// Contact form page - Full-page Askama template
 #[derive(Template)]
 #[template(path = "examples/contact.html")]
@@ -77,26 +103,7 @@ pub async fn contact_submit(
     State(_state): State<AppState>,
     Form(form): Form<ContactForm>,
 ) -> Response {
-    // Validate the form
-    let mut errors = Vec::new();
-
-    if form.name.trim().is_empty() {
-        errors.push("Name is required".to_string());
-    } else if form.name.len() < 2 {
-        errors.push("Name must be at least 2 characters".to_string());
-    }
-
-    if form.email.trim().is_empty() {
-        errors.push("Email is required".to_string());
-    } else if !form.email.contains('@') {
-        errors.push("Email must be valid".to_string());
-    }
-
-    if form.message.trim().is_empty() {
-        errors.push("Message is required".to_string());
-    } else if form.message.len() < 10 {
-        errors.push("Message must be at least 10 characters".to_string());
-    }
+    let errors = form.validate();
 
     // Return errors partial if validation fails
     if !errors.is_empty() {
@@ -144,15 +151,17 @@ pub async fn counter_page(ctx: PageContext) -> impl IntoResponse {
     HtmlTemplate::new(template)
 }
 
+#[derive(Debug, Deserialize)]
+pub struct CounterForm {
+    count: i32,
+}
+
 /// Increment counter (HTMX endpoint)
 pub async fn counter_increment(
     ctx: PageContext,
-    Form(params): Form<HashMap<String, String>>,
+    Form(form): Form<CounterForm>,
 ) -> impl IntoResponse {
-    let count: i32 = params
-        .get("count")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
+    let count = form.count;
 
     let template = CounterPartialTemplate {
         ctx,
@@ -164,12 +173,9 @@ pub async fn counter_increment(
 /// Decrement counter (HTMX endpoint)
 pub async fn counter_decrement(
     ctx: PageContext,
-    Form(params): Form<HashMap<String, String>>,
+    Form(form): Form<CounterForm>,
 ) -> impl IntoResponse {
-    let count: i32 = params
-        .get("count")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
+    let count = form.count;
 
     let template = CounterPartialTemplate {
         ctx,
@@ -221,18 +227,7 @@ mod tests {
             message: String::new(),
         };
 
-        let mut errors = Vec::new();
-        if form.name.trim().is_empty() {
-            errors.push("Name is required".to_string());
-        }
-        if form.email.trim().is_empty() {
-            errors.push("Email is required".to_string());
-        }
-        if form.message.trim().is_empty() {
-            errors.push("Message is required".to_string());
-        }
-
-        assert_eq!(errors.len(), 3);
+        assert_eq!(form.validate().len(), 3);
     }
 
     #[test]
@@ -243,17 +238,6 @@ mod tests {
             message: "This is a valid message".to_string(),
         };
 
-        let mut errors = Vec::new();
-        if form.name.trim().is_empty() {
-            errors.push("Name is required".to_string());
-        }
-        if !form.email.contains('@') {
-            errors.push("Email must be valid".to_string());
-        }
-        if form.message.trim().is_empty() {
-            errors.push("Message is required".to_string());
-        }
-
-        assert_eq!(errors.len(), 0);
+        assert!(form.validate().is_empty());
     }
 }

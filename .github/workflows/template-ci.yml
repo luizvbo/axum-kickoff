@@ -117,6 +117,33 @@ jobs:
             --destination "${RUNNER_TEMP}/render" \
             --vcs none --silent ${{ matrix.defines }}
 
+      - name: Rendered output is complete
+        run: |
+          test -f .github/workflows/ci.yml
+          test ! -e .github/ci.yml
+          test ! -e post.rhai
+          test ! -e cargo-generate.toml
+          if grep -RFn \
+            -e '{{project-name}}' \
+            -e '{{crate_name}}' \
+            -e '{% if metrics %}' \
+            -e '{% if sentry %}' \
+            -e '{% if jemalloc %}' \
+            -e '{% if tailwind %}' \
+            -e '{% if oauth_' \
+            . --exclude-dir=target --exclude-dir=.git; then
+            echo "::error::unresolved cargo-generate expressions in rendered output"
+            exit 1
+          fi
+        working-directory: ${{ runner.temp }}/render/${{ matrix.project }}
+
+      - name: Markdown links
+        uses: lycheeverse/lychee-action@e7477775783ea5526144ba13e8db5eec57747ce8 # v2.9.0
+        with:
+          workingDirectory: ${{ runner.temp }}/render/${{ matrix.project }}
+          args: --offline './**/*.md'
+          fail: true
+
       # After the render so the rendered Cargo.lock exists for keying.
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
         with:

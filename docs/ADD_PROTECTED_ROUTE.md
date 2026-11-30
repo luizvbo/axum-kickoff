@@ -1,317 +1,126 @@
 # Add a Protected Route
 
-This guide shows you how to add a route that requires user authentication.
+This guide shows how to protect a route using the authentication middleware that already ships with the generated application.
 
 ## Overview
 
-Protected routes require users to be logged in. For browser requests, anonymous users should be redirected to the login page (`/login`, which lists the enabled OAuth providers). For API requests, return a `401 Unauthorized` response.
+Authentication is resolved centrally by middleware. Handlers do not need to parse sessions or bearer tokens themselves. Use these pieces:
 
-## Step 1: Create a CurrentUser Extractor
+- `Authentication`: how the caller authenticated (cookie session or API token)
+- `CurrentUserId`: the authenticated user's ID, or a 401 response when absent
+- `AuthCheck`: endpoint-level policy for cookie-only routes or scoped API tokens
+- `csrf_protect`: already applied to cookie-authenticated mutation routes by the router
 
-First, create a reusable extractor for authenticated users in `src/middleware/auth.rs`:
+Do not implement a second `CurrentUser` extractor or token parser unless you are deliberately replacing the existing middleware.
 
-```rust
-use axum::{
-    async_trait,
-    extract::{FromRequestParts, TypedHeader},
-    headers::{authorization::Bearer, Authorization},
-    http::request::FromRef,
-    RequestPartsExt,
-};
-use crate::app::AppState;
-use crate::middleware::SessionExtension;
-use crate::models::User;
-use crate::util::errors::{unauthorized, AppResult};
-
-/// Extractor for authenticated users
-///
-/// Returns 401 if user is not logged in
-pub struct CurrentUser(pub User);
-
-#[async_trait]
-impl<S> FromRequestParts<S> for CurrentUser
-where
-    S: Send + Sync,
-    AppState: FromRef<S>,
-{
-    type Rejection = AppResult<axum::http::StatusCode>;
-
-    async fn from_request_parts(
-        parts: &mut http::request::Parts,
-        state: &S,
-    ) -> Result<Self, Self::Rejection> {
-        let state = AppState::from_ref(state);
-
-        // Try session auth first
-        if let Some(session) = parts.extract::<SessionExtension>().await.ok() {
-            if let Some(user_id_str) = session.get("user_id") {
-                if let Ok(user_id) = user_id_str.parse::<u64>() {
-                    let mut db = state.0.database.db_clone();
-                    if let Ok(user) = User::get_by_id(&mut db, user_id).await {
-                        return Ok(CurrentUser(user));
-                    }
-                }
-            }
-        }
-
-        // Try API token auth
-        if let Ok(TypedHeader(auth)) = TypedHeader::<Authorization<Bearer>>::from_request_parts(parts, state).await {
-            let token = auth.token();
-            // Validate token and fetch user
-            // (Implement token validation logic)
-        }
-
-        Err(unauthorized("Authentication required"))
-    }
-}
-
-/// Optional extractor for authenticated users
-///
-/// Returns None if user is not logged in
-pub struct OptionalCurrentUser(pub Option<User>);
-
-#[async_trait]
-impl<S> FromRequestParts<S> for OptionalCurrentUser
-where
-    S: Send + Sync,
-    AppState: FromRef<S>,
-{
-    type Rejection = std::convert::Infallible;
-
-    async fn from_request_parts(
-        parts: &mut http::request::Parts,
-        state: &S,
-    ) -> Result<Self, Self::Rejection> {
-        match CurrentUser::from_request_parts(parts, state).await {
-            Ok(user) => Ok(OptionalCurrentUser(Some(user.0))),
-            Err(_) => Ok(OptionalCurrentUser(None)),
-        }
-    }
-}
-```
-
-## Step 2: Use the Extractor in Your Handler
-
-Use the `CurrentUser` extractor in your protected route handler:
+## Protected browser page
 
 ```rust
 use axum::extract::State;
-use crate::middleware::auth::CurrentUser;
+use askama::Template;
+
 use crate::app::AppState;
-use crate::util::errors::{db_error, AppResult};
-use crate::templates::HtmlTemplate;
-
-pub async fn dashboard(
-    CurrentUser(user): CurrentUser,
-    State(state): State<AppState>,
-) -> AppResult<HtmlTemplate<DashboardTemplate>> {
-    // User is authenticated, proceed with the handler
-    let mut db = state.0.database.db_clone();
-
-    // Fetch user-specific data
-    let posts = Post::filter(Post::fields().user_id().eq(user.id))
-        .exec(&mut db)
-        .await
-        .map_err(db_error)?;
-
-    Ok(HtmlTemplate(DashboardTemplate {
-        user,
-        posts,
-    }))
-}
-```
-
-## Step 3: Add the Route
-
-Add the protected route to your router:
-
-```rust
-use axum::routing::get;
-use crate::controllers::your_controller;
-
-// In your router function
-.route("/dashboard", get(controllers::your_controller::dashboard))
-```
-
-## Step 4: Handle Redirects for Browser Requests
-
-For browser requests, you may want to redirect anonymous users to the login page instead of returning 401. Create a middleware or modify your extractor:
-
-```rust
-pub async fn require_auth_or_redirect(
-    session: SessionExtension,
-) -> Result<CurrentUser, Redirect> {
-    if let Some(user_id_str) = session.get("user_id") {
-        if let Ok(user_id) = user_id_str.parse::<u64>() {
-            // Fetch user from database
-            // Return CurrentUser
-        }
-    }
-
-    // Redirect to the login page with return URL
-    Err(Redirect::to("/login?redirect_to=/dashboard"))
-}
-```
-
-## Complete Example
-
-Here's a complete example for a protected dashboard page:
-
-### Extractor (`src/middleware/auth.rs`)
-
-```rust
-use axum::{
-    async_trait,
-    extract::FromRequestParts,
-    http::request::FromRef,
-};
-use crate::app::AppState;
-use crate::middleware::SessionExtension;
-use crate::models::User;
-use crate::util::errors::{unauthorized, AppResult};
-
-pub struct CurrentUser(pub User);
-
-#[async_trait]
-impl<S> FromRequestParts<S> for CurrentUser
-where
-    S: Send + Sync,
-    AppState: FromRef<S>,
-{
-    type Rejection = AppResult<axum::http::StatusCode>;
-
-    async fn from_request_parts(
-        parts: &mut http::request::Parts,
-        state: &S,
-    ) -> Result<Self, Self::Rejection> {
-        let state = AppState::from_ref(state);
-
-        if let Some(session) = parts.extract::<SessionExtension>().await.ok() {
-            if let Some(user_id_str) = session.get("user_id") {
-                if let Ok(user_id) = user_id_str.parse::<u64>() {
-                    let mut db = state.0.database.db_clone();
-                    if let Ok(user) = User::get_by_id(&mut db, user_id).await {
-                        return Ok(CurrentUser(user));
-                    }
-                }
-            }
-        }
-
-        Err(unauthorized("Authentication required"))
-    }
-}
-```
-
-### Controller (`src/controllers/dashboard.rs`)
-
-```rust
-use axum::extract::State;
-use crate::middleware::auth::CurrentUser;
-use crate::app::AppState;
+use crate::middleware::CurrentUserId;
 use crate::models::Post;
+use crate::router::{HtmlTemplate, PageContext};
+use crate::util::auth::{AuthCheck, Authentication};
 use crate::util::errors::{db_error, AppResult};
-use crate::templates::HtmlTemplate;
+
+#[derive(Template)]
+#[template(path = "dashboard.html")]
+struct DashboardTemplate {
+    ctx: PageContext,
+    post_count: usize,
+}
 
 pub async fn dashboard(
-    CurrentUser(user): CurrentUser,
+    ctx: PageContext,
+    auth: Authentication,
+    CurrentUserId(user_id): CurrentUserId,
     State(state): State<AppState>,
 ) -> AppResult<HtmlTemplate<DashboardTemplate>> {
-    let mut db = state.0.database.db_clone();
+    // Browser pages that mutate or manage user data usually require cookies.
+    // For a read-only page you may instead allow tokens with AuthCheck::new().
+    AuthCheck::only_cookie().check(&auth)?;
 
-    let posts = Post::filter(Post::fields().user_id().eq(user.id))
+    let mut db = state.0.database.db_clone();
+    let posts = Post::filter(Post::fields().user_id().eq(user_id))
         .exec(&mut db)
         .await
         .map_err(db_error)?;
 
-    Ok(HtmlTemplate(DashboardTemplate {
-        user: user.clone(),
-        username: user.login,
+    Ok(HtmlTemplate::new(DashboardTemplate {
+        ctx,
         post_count: posts.len(),
     }))
 }
 ```
 
-### Template (`templates/dashboard.html`)
+`HtmlTemplate::new` is the constructor used by the application; `HtmlTemplate` and `PageContext` are exported from `crate::router`.
 
-```html
-{% extends "base.html" %}
+## Protected API mutation
 
-{% block title %}Dashboard{% endblock %}
+Use `AuthCheck` to declare whether API tokens are accepted and which scopes they need:
 
-{% block content %}
-<div class="container mx-auto p-4">
-    <h1 class="text-3xl font-bold mb-4">Welcome, {{ username }}!</h1>
+```rust
+use axum::{extract::State, Json};
+use crate::app::AppState;
+use crate::middleware::CurrentUserId;
+use crate::models::token::ActionScope;
+use crate::util::auth::{AuthCheck, Authentication};
+use crate::util::errors::AppResult;
 
-    <div class="bg-white rounded-lg shadow p-6 mb-6">
-        <h2 class="text-xl font-semibold mb-2">Your Posts</h2>
-        <p class="text-gray-600">You have {{ post_count }} posts.</p>
-    </div>
-</div>
-{% endblock %}
+pub async fn create_thing(
+    auth: Authentication,
+    CurrentUserId(user_id): CurrentUserId,
+    State(state): State<AppState>,
+    Json(input): Json<CreateThingRequest>,
+) -> AppResult<impl axum::response::IntoResponse> {
+    AuthCheck::new()
+        .with_action_scope(ActionScope::Create)
+        .for_crate("things")
+        .check(&auth)?;
+
+    // Validate input, authorize ownership of any referenced resource, then write.
+    // `user_id` is available for ownership checks regardless of auth method.
+    Ok(axum::http::StatusCode::CREATED)
+}
 ```
 
-### Router (`src/router.rs`)
+Use:
+
+- `AuthCheck::only_cookie()` for browser-only account-management actions such as token creation/revocation.
+- `AuthCheck::new()` when both cookies and legacy/unscoped tokens may call the endpoint.
+- `.with_action_scope(...)` to require create/read/update/delete permission from scoped tokens.
+- `.for_crate("things")` to require the token's resource scope to cover the resource family.
+- `CurrentUserId` whenever the handler needs the authenticated user ID.
+
+## Register the route
+
+Add the handler to the protected route group in `src/router.rs`:
 
 ```rust
 .route("/dashboard", get(controllers::dashboard::dashboard))
 ```
 
-## API-Only Protected Routes
+Routes in the protected API group already receive authentication middleware. Cookie-authenticated unsafe methods in that group are also protected by the existing CSRF route layer. Do not add a second CSRF middleware to an individual route.
 
-For API endpoints that should always return 401 (not redirect):
+## Anonymous browser requests
 
-```rust
-pub async fn api_create_post(
-    CurrentUser(user): CurrentUser,
-    State(state): State<AppState>,
-    Json(req): Json<CreatePostRequest>,
-) -> AppResult<impl IntoResponse> {
-    // Handler logic
-    Ok(Json(created_post))
-}
-```
+API-style protected routes return `401 Unauthorized` through the existing error handling. If a browser page should redirect instead, perform that redirect in a small page-specific wrapper or dedicated middleware, but reuse the existing session/middleware state rather than reparsing cookies or tokens.
 
-## Optional Authentication
+## Ownership checks
 
-For routes that work with or without authentication:
+Authentication is not object-level authorization. When reading, updating, or deleting a user-owned row, include the authenticated user ID in the query:
 
 ```rust
-use crate::middleware::auth::OptionalCurrentUser;
-
-pub async fn public_page(
-    OptionalCurrentUser(maybe_user): OptionalCurrentUser,
-) -> AppResult<HtmlTemplate<PublicTemplate>> {
-    let username = maybe_user.map(|u| u.login);
-
-    Ok(HtmlTemplate(PublicTemplate {
-        username,
-    }))
-}
+let post = Post::filter(Post::fields().id().eq(post_id))
+    .filter(Post::fields().user_id().eq(user_id))
+    .first()
+    .exec(&mut db)
+    .await
+    .map_err(db_error)?
+    .ok_or_else(not_found)?;
 ```
 
-## Testing Protected Routes
-
-Test that protected routes reject unauthenticated requests:
-
-```rust
-#[tokio::test]
-async fn test_dashboard_requires_auth() {
-    let app = create_test_app().await;
-
-    let response = app
-        .oneshot(Request::builder()
-            .uri("/dashboard")
-            .body(Body::empty())
-            .unwrap())
-        .await
-        .unwrap();
-
-    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-}
-```
-
-## Next Steps
-
-- Learn how to [add an HTMX form](ADD_HTMX_FORM.md) for creating resources
-- Learn about [API token authentication](../AUTHENTICATION.md)
-- Review the [production checklist](PRODUCTION_CHECKLIST.md)
+Returning 404 for another user's object avoids exposing whether the object exists.

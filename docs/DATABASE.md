@@ -215,108 +215,138 @@ Toasty provides a fluent, type-safe query API.
 
 ### Basic Queries
 
+These examples target Toasty `=0.11.0`, the exact version pinned by this template.
+
 ```rust
 use crate::models::User;
 
-// Find by ID
-let user = User::get(id).exec(&db).await?;
+// Find one record by a field
+let user = User::filter(User::fields().id().eq(user_id))
+    .first()
+    .exec(&mut db)
+    .await?;
 
-// Find by unique field
-let user = User::get_by_provider_and_provider_user_id(&mut db, provider, provider_user_id).await?;
+// Find all matching records
+let users = User::filter(User::fields().is_active().eq(true))
+    .exec(&mut db)
+    .await?;
 
-// Find all records
-let users = User::all().exec(&db).await?;
-
-// Count records
-let count = User::all().count(&db).await?;
+// Count matching records
+let active_count = User::filter(User::fields().is_active().eq(true))
+    .count()
+    .exec(&mut db)
+    .await?;
 ```
 
 ### Filtering
 
 ```rust
-// Single condition
-let active_users = User::filter(User::IsActive.eq(true))
-    .exec(&db)
+use crate::models::Post;
+
+// Multiple chained conditions
+let posts = Post::filter(Post::fields().user_id().eq(user_id))
+    .filter(Post::fields().published().eq(true))
+    .exec(&mut db)
     .await?;
 
-// Multiple conditions
-let recent_users = User::filter(User::IsActive.eq(true))
-    .filter(User::CreatedAt.gt(some_timestamp))
-    .exec(&db)
-    .await?;
-
-// Complex conditions
-let users = User::filter(
-    User::IsActive.eq(true)
-        .and(User::GhLogin.like("admin%"))
+// Combined conditions
+let posts = Post::filter(
+    Post::fields()
+        .published()
+        .eq(true)
+        .and(Post::fields().user_id().eq(user_id)),
 )
-.exec(&db)
+.exec(&mut db)
 .await?;
 ```
 
 ### Sorting
 
 ```rust
-// Sort ascending
-let users = User::all()
-    .sort(User::CreatedAt.asc())
-    .exec(&db)
+// One field
+let posts = Post::filter(Post::fields().published().eq(true))
+    .order_by(Post::fields().created_at().desc())
+    .exec(&mut db)
     .await?;
 
-// Sort descending
-let users = User::all()
-    .sort(User::CreatedAt.desc())
-    .exec(&db)
-    .await?;
-
-// Multiple sort fields
-let users = User::all()
-    .sort(User::IsActive.desc())
-    .sort(User::CreatedAt.asc())
-    .exec(&db)
+// Deterministic ordering with a tie-breaker
+let posts = Post::filter(Post::fields().published().eq(true))
+    .order_by((
+        Post::fields().created_at().desc(),
+        Post::fields().id().desc(),
+    ))
+    .exec(&mut db)
     .await?;
 ```
 
 ### Limiting and Pagination
 
 ```rust
-// Limit results
-let users = User::all()
-    .limit(10)
-    .exec(&db)
-    .await?;
-
-// Offset for pagination
-let page2 = User::all()
-    .limit(10)
-    .offset(10)
-    .exec(&db)
+let posts = Post::filter(Post::fields().published().eq(true))
+    .order_by((
+        Post::fields().created_at().desc(),
+        Post::fields().id().desc(),
+    ))
+    .limit(per_page)
+    .offset(offset)
+    .exec(&mut db)
     .await?;
 ```
 
 ### Creating Records
 
-```rust
-use crate::models::User;
+Use the model constructor for validation/default values, then `toasty::create!`:
 
-let user = User::new(provider, provider_user_id, login, name, email, avatar_url);
-// Users are created by the OAuth callback handler; use builders in tests.
+```rust
+let post = Post::new(user_id, title, content);
+
+let post = toasty::create!(Post {
+    user_id: post.user_id,
+    title: post.title,
+    content: post.content,
+    published: post.published,
+    created_at: post.created_at,
+    updated_at: post.updated_at,
+})
+.exec(&mut db)
+.await?;
 ```
 
 ### Updating Records
 
+Fetch with ownership constraints, then use `toasty::update!`:
+
 ```rust
-let mut user = User::get(id).exec(&db).await?;
-user.name = Some("New Name".to_string());
-user.touch(); // Update timestamp
-user.update(&db).await?;
+let mut post = Post::filter(Post::fields().id().eq(post_id))
+    .filter(Post::fields().user_id().eq(user_id))
+    .first()
+    .exec(&mut db)
+    .await?
+    .ok_or_else(not_found)?;
+
+let updated_at = jiff::Timestamp::now();
+toasty::update!(post {
+    title: new_title.clone(),
+    content: new_content.clone(),
+    updated_at,
+})
+.exec(&mut db)
+.await?;
 ```
+
+Timestamps in this project use `jiff::Timestamp`.
 
 ### Deleting Records
 
 ```rust
-let user = User::get(id).exec(&db).await?;
-user.delete(&db).await?;
+let post = Post::filter(Post::fields().id().eq(post_id))
+    .filter(Post::fields().user_id().eq(user_id))
+    .first()
+    .exec(&mut db)
+    .await?
+    .ok_or_else(not_found)?;
+
+post.delete().exec(&mut db).await?;
 ```
 
 ## Relationships
@@ -353,7 +383,7 @@ pub struct User {
 
 ```rust
 // Get all posts by a user
-let posts = Post::filter(Post::UserId.eq(user_id))
+let posts = Post::filter(Post::fields().user_id().eq(user_id))
     .exec(&db)
     .await?;
 

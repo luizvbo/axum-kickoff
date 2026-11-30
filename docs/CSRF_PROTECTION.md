@@ -1,126 +1,76 @@
 # CSRF Protection
 
-This document describes the CSRF (Cross-Site Request Forgery) protection implementation in this application.
+This document describes the Cross-Site Request Forgery protection implemented by the generated application.
 
-## Overview
+## How it works
 
-CSRF protection is enabled by default for all unsafe HTTP methods (POST, PUT, PATCH, DELETE). The implementation uses per-session CSRF tokens that are automatically generated and validated.
+Unsafe cookie-authenticated HTTP methods (POST, PUT, PATCH, DELETE) require a token bound to the authenticated session. Tokens can be submitted either as:
 
-## How It Works
+- the `X-CSRF-Token` request header, or
+- a `csrf_token` form field
 
-1. **Token Generation**: When a user first visits the site, a CSRF token is automatically generated and stored in their session.
+Bearer-token API requests bypass CSRF validation because they do not use ambient cookie authentication.
 
-2. **Token Validation**: For unsafe HTTP methods, the middleware validates that the request includes a valid CSRF token matching the one in the session.
+## HTML forms
 
-3. **Token Submission**: CSRF tokens can be submitted via:
-   - HTTP header: `X-CSRF-Token`
-   - Form field: `csrf_token`
-
-## Usage
-
-### In Askama Templates
-
-The CSRF token is automatically available in templates through the `csrf_token` variable:
+`PageContext` exposes the token to Askama templates as `ctx.csrf_token`:
 
 ```html
-<form method="POST" action="/submit">
-    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-    <!-- other form fields -->
+<form method="post" action="/submit">
+    <input type="hidden" name="csrf_token" value="{{ ctx.csrf_token }}">
     <button type="submit">Submit</button>
 </form>
 ```
 
-### With HTMX
+## HTMX
 
-For HTMX requests, you can configure HTMX to automatically include the CSRF token:
+The project uses its vendored HTMX 2.x bundle, not a CDN copy. CSRF is configured in `templates/base.html` with `hx-headers` on the root page element:
 
 ```html
-<head>
-    <meta name="htmx-config" content='{"csrfToken": "{{ csrf_token }}"}'>
-    <script src="https://unpkg.com/htmx.org@1.9.10"></script>
-</head>
+<body{% if !ctx.csrf_token.is_empty() %} hx-headers='{"X-CSRF-Token": "{{ ctx.csrf_token | safe }}"}'{% endif %}>
 ```
 
-HTMX will then automatically include the CSRF token in requests.
+HTMX sends that header with requests initiated inside the body. There is no standard HTMX `csrfToken` meta-tag option; do not rely on a `csrfToken` property inside the `htmx-config` meta tag.
 
-### Manual Header Submission
+The existing `htmx-config` meta tag in this project is used only for unrelated HTMX settings such as indicator styles and script evaluation restrictions.
 
-For API clients or custom JavaScript, include the token in the `X-CSRF-Token` header:
+## Fetch or custom JavaScript
+
+Include the header explicitly:
 
 ```javascript
 fetch('/api/v1/tokens', {
     method: 'POST',
     headers: {
         'Content-Type': 'application/json',
-        'X-CSRF-Token': csrfToken
+        'X-CSRF-Token': csrfToken,
     },
-    body: JSON.stringify(data)
+    body: JSON.stringify(data),
 });
 ```
 
-### In Handlers
+## Where validation is applied
 
-To get the CSRF token in a handler:
+`csrf_protect` is applied as a route layer to the protected route group in `src/router.rs`; individual handlers normally do not call it directly. Cookie-authenticated sessions that have a `user_id` but no CSRF token are rejected rather than silently bypassed.
 
-```rust
-use axum::extract::Extension;
-use crate::middleware::{SessionExtension, get_or_create_csrf_token};
+CSRF tokens are minted lazily only when there is session state worth protecting. Anonymous page requests can render an empty token without creating a session cookie.
 
-async fn my_handler(
-    Extension(session): Extension<SessionExtension>,
-) -> Html<String> {
-    let csrf_token = get_or_create_csrf_token(&session);
-    // Use the token in your response
-}
-```
+## Security properties
 
-## Middleware
+- Safe methods (GET, HEAD, OPTIONS) are exempt.
+- Tokens are generated with a cryptographically secure random generator.
+- Session cookies are encrypted and use browser security attributes.
+- Cross-origin browser requests are additionally constrained by origin checks and `SameSite` cookie behavior.
+- Validation failures return a controlled 400/403-style application error rather than exposing internals.
 
-### Token creation
+## Testing checklist
 
-CSRF tokens are created lazily via `get_or_create_csrf_token`: `PageContext`
-calls it when rendering pages, but only when the session carries state worth
-protecting (a `user_id` or an existing token). Anonymous, sessionless page
-requests render an empty token and do not emit `Set-Cookie`. The token is
-minted automatically on the first page a user loads after logging in.
+For a protected cookie-authenticated mutation:
 
-### `csrf_protect`
+1. no token is rejected;
+2. an incorrect token is rejected;
+3. the session's correct token succeeds;
+4. bearer-token authentication is not subjected to cookie CSRF validation;
+5. safe methods continue to work without a token.
 
-Validates CSRF tokens for unsafe HTTP methods (POST, PUT, PATCH, DELETE). It
-is applied as a `route_layer` to the protected route group in
-`src/router.rs`. Token-authenticated (Bearer) requests bypass it, and
-sessions with a `user_id` but no token are rejected rather than skipped.
-
-## Configuration
-
-No additional configuration is required. CSRF protection works out of the box with the existing session configuration.
-
-## Security Considerations
-
-- CSRF tokens are 32-character alphanumeric strings generated using a cryptographically secure random number generator.
-- Tokens are stored in encrypted session cookies, preventing tampering and client-side reading.
-- Safe HTTP methods (GET, HEAD, OPTIONS) are exempt from CSRF validation.
-- The middleware returns a 400 Bad Request error if CSRF validation fails.
-
-## Testing
-
-To test CSRF protection:
-
-1. Make a POST request without a CSRF token - should return 400
-2. Make a POST request with an invalid CSRF token - should return 400
-3. Make a POST request with a valid CSRF token - should succeed
-4. Make a GET request without a CSRF token - should succeed (safe method)
-
-## HTMX Integration
-
-The template includes HTMX configuration to automatically include the CSRF token in requests. This is done via the `htmx-config` meta tag in the HTML head:
-
-```html
-<meta name="htmx-config" content='{"csrfToken": "{{ csrf_token }}"}'>
-```
-
-This configuration tells HTMX to automatically include the CSRF token in the `X-CSRF-Token` header for all requests.
-
-## Disabling CSRF Protection
-
-To disable CSRF protection for specific routes (e.g., public API endpoints), simply don't apply the `protect` middleware to those routes. Note that this should only be done for endpoints that don't perform state-changing operations or that use alternative authentication mechanisms (e.g., API tokens).
+Do not disable the route layer merely because a browser form fails. First inspect whether the form field or `X-CSRF-Token` header is actually present in the request.
