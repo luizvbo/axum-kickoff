@@ -447,13 +447,13 @@ async fn token_auth_for_inactive_user_is_forbidden() {
 }
 
 /// Token creation is capped at 500 active tokens per user, like crates.io —
-/// token rows cannot accumulate without bound.
+/// including when two requests race at the boundary.
 #[tokio::test]
-async fn create_token_enforces_per_user_cap() {
+async fn concurrent_create_token_enforces_per_user_cap() {
     let (cookie_user, csrf_token, user_id) = setup_auth_user().await;
     let mut db = cookie_user.app().db().db_clone();
 
-    for i in 0..500 {
+    for i in 0..499 {
         cookie_user
             .app()
             .token_builder(user_id, &format!("cap-token-{i}"))
@@ -463,19 +463,37 @@ async fn create_token_enforces_per_user_cap() {
     }
 
     let headers = cookie_user.headers_with_csrf(&csrf_token);
-    let response = cookie_user
-        .post_with_headers::<Value>(
+    let create = |name: &str| {
+        cookie_user.post_with_headers::<Value>(
             "/api/v1/tokens",
-            &json!({
-                "name": "one-too-many",
+            json!({
+                "name": name,
                 "resource_scopes": ["*"],
                 "action_scopes": ["admin"]
             }),
-            headers,
+            headers.clone(),
         )
-        .await;
+    };
 
-    response.assert_status(StatusCode::BAD_REQUEST);
+    let (first, second) = tokio::join!(create("boundary-token-1"), create("boundary-token-2"));
+    let statuses = [first.status(), second.status()];
+
+    assert_eq!(
+        statuses
+            .iter()
+            .filter(|status| **status == StatusCode::CREATED)
+            .count(),
+        1,
+        "exactly one boundary request should succeed; got {statuses:?}"
+    );
+    assert_eq!(
+        statuses
+            .iter()
+            .filter(|status| **status == StatusCode::BAD_REQUEST)
+            .count(),
+        1,
+        "exactly one boundary request should hit the cap; got {statuses:?}"
+    );
 }
 
 /// `list_tokens` hides revoked tokens entirely and expired tokens once the

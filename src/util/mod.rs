@@ -3,6 +3,7 @@
 pub mod auth;
 pub mod errors;
 pub mod oauth;
+pub mod pagination;
 pub mod response;
 pub mod token;
 

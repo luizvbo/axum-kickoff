@@ -144,6 +144,28 @@ jobs:
           args: --offline './**/*.md'
           fail: true
 
+      - name: Documentation examples use current APIs
+        run: |
+          test -f src/controllers/examples.rs
+          test -f templates/examples/contact.html
+          test -f templates/examples/contact_success.html
+          test -f templates/examples/contact_errors.html
+          if grep -RFn \
+            -e 'crate::templates::' \
+            -e 'axum::async_trait' \
+            -e 'TypedHeader' \
+            -e 'axum::headers' \
+            -e 'User::IsActive' \
+            -e 'User::CreatedAt' \
+            -e 'user.update(&db)' \
+            -e 'User::all().count' \
+            -e 'htmx.org@1' \
+            docs; then
+            echo "::error::stale API usage in documentation examples"
+            exit 1
+          fi
+        working-directory: ${{ runner.temp }}/render/${{ matrix.project }}
+
       # After the render so the rendered Cargo.lock exists for keying.
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
         with:
