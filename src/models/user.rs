@@ -127,15 +127,14 @@ impl User {
     pub async fn bump_session_epoch(&mut self, pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
         use jiff_sqlx::ToSqlx;
 
-        let session_epoch = self.session_epoch + 1;
         let updated_at = jiff::Timestamp::now();
-        sqlx::query("UPDATE users SET session_epoch = $1, updated_at = $2 WHERE id = $3")
-            .bind(session_epoch)
-            .bind(updated_at.to_sqlx())
-            .bind(self.id)
-            .execute(pool)
-            .await?;
-        self.session_epoch = session_epoch;
+        self.session_epoch = sqlx::query_scalar::<_, i32>(
+            "UPDATE users SET session_epoch = session_epoch + 1, updated_at = $1 WHERE id = $2 RETURNING session_epoch",
+        )
+        .bind(updated_at.to_sqlx())
+        .bind(self.id)
+        .fetch_one(pool)
+        .await?;
         self.updated_at = updated_at;
         Ok(())
     }

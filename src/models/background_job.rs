@@ -19,7 +19,7 @@ pub struct BackgroundJob {
     pub job_type: String,
     /// JSON-encoded job payload
     pub data: String,
-    /// Number of retry attempts already made
+    /// Number of attempts already consumed by written leases
     pub retries: i32,
     /// Higher values are processed first
     pub priority: i16,

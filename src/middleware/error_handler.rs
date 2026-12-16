@@ -48,14 +48,14 @@ pub async fn middleware(req: Request, next: Next) -> Response {
         error!(
             "Server error response: {} {} - Status: {}",
             method,
-            uri,
+            uri.path(),
             response.status()
         );
     } else if response.status().is_client_error() {
         warn!(
             "Client error response: {} {} - Status: {}",
             method,
-            uri,
+            uri.path(),
             response.status()
         );
     }

@@ -79,18 +79,6 @@ let bytes = Bytes::from_static(b"hello world");
 storage.upload("test.txt", bytes).await?;
 ```
 
-#### Upload with Content Type
-
-```rust
-storage.upload_with_content_type(
-    "test.json",
-    bytes,
-    "application/json"
-).await?;
-```
-
-Note: Local filesystem doesn't store content-type metadata. This is a no-op for local storage but kept for API compatibility with S3.
-
 #### Download
 
 ```rust
@@ -327,7 +315,8 @@ The storage layer prevents path traversal by:
 
 - Using `PathBuf::join()` which handles path components safely
 - Not allowing `..` in paths
-- Validating paths before operations
+- Rejecting symbolic links in stored paths and not following them in recursive operations
+- Replacing files by writing a temporary file in the same directory and renaming it after a successful write
 
 ### Access Control
 

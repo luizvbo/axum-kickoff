@@ -90,6 +90,29 @@ async fn create_post_with_empty_content_returns_400() {
 }
 
 #[tokio::test]
+async fn create_post_enforces_content_size_boundary() {
+    let (cookie_user, csrf_token, _) = setup_auth_user().await;
+
+    for (len, expected) in [
+        (64 * 1024, StatusCode::CREATED),
+        (64 * 1024 + 1, StatusCode::BAD_REQUEST),
+    ] {
+        let headers = cookie_user.headers_with_csrf(&csrf_token);
+        let response = cookie_user
+            .post_with_headers::<Value>(
+                "/api/v1/posts",
+                &json!({
+                    "title": "title",
+                    "content": "a".repeat(len)
+                }),
+                headers,
+            )
+            .await;
+        response.assert_status(expected);
+    }
+}
+
+#[tokio::test]
 async fn list_posts_returns_user_posts() {
     let (cookie_user, _csrf_token, user_id) = setup_auth_user().await;
 
@@ -415,6 +438,36 @@ async fn update_post_with_empty_title_returns_400() {
         .await;
 
     response.assert_status(StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn update_post_enforces_content_size_boundary() {
+    let (cookie_user, csrf_token, user_id) = setup_auth_user().await;
+    let db = cookie_user.app().db().pool();
+    let post = cookie_user
+        .app()
+        .post_builder(user_id, "Title")
+        .build(db)
+        .await
+        .unwrap();
+
+    for (len, expected) in [
+        (64 * 1024, StatusCode::OK),
+        (64 * 1024 + 1, StatusCode::BAD_REQUEST),
+    ] {
+        let headers = cookie_user.headers_with_csrf(&csrf_token);
+        let response = cookie_user
+            .patch_with_headers::<Value>(
+                &format!("/api/v1/posts/{}", post.id),
+                &json!({
+                    "title": "title",
+                    "content": "a".repeat(len)
+                }),
+                headers,
+            )
+            .await;
+        response.assert_status(expected);
+    }
 }
 
 #[tokio::test]

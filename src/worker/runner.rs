@@ -11,10 +11,14 @@
 //! crates.io documents for its background jobs). There is no lease heartbeat:
 //! every job must complete within the configured visibility timeout.
 //!
-//! On success the row is deleted. On failure the lease is released and the
-//! job is rescheduled via `run_at` with exponential backoff; once it has been
-//! attempted `max_retries` times it is marked dead (`failed_at` set) instead
-//! of being rescheduled, so poison jobs cannot retry forever.
+//! Every written lease consumes one attempt: `retries` is incremented in the
+//! same reservation update that writes `locked_until`/`locked_by`, before the
+//! handler starts. A crash mid-job therefore consumes retry budget even though
+//! no failure finalization ran. On success the row is deleted. On failure the
+//! lease is released and the job is rescheduled via `run_at` with exponential
+//! backoff; once it has been attempted `max_retries` times it is marked dead
+//! (`failed_at` set) instead of being rescheduled, so poison jobs cannot retry
+//! forever.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -44,7 +48,7 @@ use crate::worker::Job;
 /// equality constraint on the second column, `locked_until IS NULL` /
 /// `locked_until < ?` constrain the third, and `run_at <= ?` the fourth.
 const PG_RESERVE_SELECT_SQL: &str = r#"
-    SELECT id, job_type, data, retries
+    SELECT id, job_type, data, retries, locked_until IS NOT NULL AS expired_claim
     FROM background_jobs
     WHERE queue = $1
       AND failed_at IS NULL
@@ -54,8 +58,12 @@ const PG_RESERVE_SELECT_SQL: &str = r#"
     FOR UPDATE SKIP LOCKED
 "#;
 
-const PG_RESERVE_UPDATE_SQL: &str =
-    "UPDATE background_jobs SET locked_until = $1, locked_by = $2 WHERE id = $3";
+const PG_RESERVE_UPDATE_SQL: &str = "UPDATE background_jobs SET retries = retries + 1, locked_until = $1, locked_by = $2 WHERE id = $3";
+
+// Expired claims belong to the worker that crashed, so reaping them cannot
+// use the `locked_by` guard used for normal finalization. The reservation
+// transaction already holds the row lock, making the id-only update safe.
+const PG_REAP_DEAD_SQL: &str = "UPDATE background_jobs SET failed_at = $1, locked_until = NULL, locked_by = NULL WHERE id = $2";
 
 // Finalization statements are guarded by `locked_by`: if this worker's lease
 // expired while the job was still running and another worker has since
@@ -63,9 +71,9 @@ const PG_RESERVE_UPDATE_SQL: &str =
 // new claim.
 const PG_DELETE_SQL: &str = "DELETE FROM background_jobs WHERE id = $1 AND locked_by = $2";
 
-const PG_RETRY_SQL: &str = "UPDATE background_jobs SET retries = retries + 1, run_at = $1, locked_until = NULL, locked_by = NULL WHERE id = $2 AND locked_by = $3";
+const PG_RETRY_SQL: &str = "UPDATE background_jobs SET run_at = $1, locked_until = NULL, locked_by = NULL WHERE id = $2 AND locked_by = $3";
 
-const PG_DEAD_SQL: &str = "UPDATE background_jobs SET retries = retries + 1, failed_at = $1, locked_until = NULL, locked_by = NULL WHERE id = $2 AND locked_by = $3";
+const PG_DEAD_SQL: &str = "UPDATE background_jobs SET failed_at = $1, locked_until = NULL, locked_by = NULL WHERE id = $2 AND locked_by = $3";
 
 /// Default duration a claimed job stays invisible to other workers. Long
 /// enough for real jobs to finish, short enough that a crashed worker's jobs
@@ -365,6 +373,7 @@ impl Runner {
             now,
             lease_until,
             &self.worker_id,
+            self.max_retries,
         )
         .await
         {
@@ -415,7 +424,7 @@ impl Runner {
             Ok(()) => delete_job(&mut finalize_tx, job.id, &self.worker_id)
                 .await
                 .context("Failed to delete completed job"),
-            Err(_) if job.retries + 1 >= self.max_retries => {
+            Err(_) if job.retries >= self.max_retries => {
                 mark_job_dead(&mut finalize_tx, job.id, &self.worker_id)
                     .await
                     .context("Failed to mark exhausted job as dead")
@@ -425,7 +434,7 @@ impl Runner {
                 // before the handler ran. A job that executes longer than
                 // its computed delay would otherwise get a `run_at` in the
                 // past and retry in a hot loop.
-                let next_run = compute_retry_time(jiff::Timestamp::now(), job.retries);
+                let next_run = compute_retry_time(jiff::Timestamp::now(), job.retries - 1);
                 update_job(&mut finalize_tx, job.id, &self.worker_id, next_run)
                     .await
                     .context("Failed to reschedule failed job")
@@ -450,7 +459,7 @@ impl Runner {
                 error!(
                     job_id = %job.id,
                     job_type = %job.job_type,
-                    attempts = job.retries + 1,
+                    attempts = job.retries,
                     error = ?e,
                     "Job exhausted retries; marked dead"
                 );
@@ -499,38 +508,63 @@ async fn reserve_next(
     now: jiff::Timestamp,
     lease_until: jiff::Timestamp,
     worker_id: &str,
+    max_retries: i32,
 ) -> anyhow::Result<Option<ClaimedJob>> {
-    let row = sqlx::query(PG_RESERVE_SELECT_SQL)
-        .bind(queue)
-        .bind(now.to_sqlx())
-        .fetch_optional(&mut **tx)
-        .await
-        .context("Failed to select next job")?;
+    loop {
+        let row = sqlx::query(PG_RESERVE_SELECT_SQL)
+            .bind(queue)
+            .bind(now.to_sqlx())
+            .fetch_optional(&mut **tx)
+            .await
+            .context("Failed to select next job")?;
 
-    let Some(row) = row else {
-        return Ok(None);
-    };
+        let Some(row) = row else {
+            return Ok(None);
+        };
 
-    let job = ClaimedJob {
-        id: row.try_get("id").context("Failed to decode job id")?,
-        job_type: row
-            .try_get("job_type")
-            .context("Failed to decode job type")?,
-        data: row.try_get("data").context("Failed to decode job data")?,
-        retries: row
+        let id: i64 = row.try_get("id").context("Failed to decode job id")?;
+        let retries: i32 = row
             .try_get("retries")
-            .context("Failed to decode job retries")?,
-    };
+            .context("Failed to decode job retries")?;
+        // Any selected non-null lease is expired: active leases do not
+        // satisfy the reservation predicate.
+        let expired_claim: bool = row
+            .try_get("expired_claim")
+            .context("Failed to decode job claim state")?;
 
-    sqlx::query(PG_RESERVE_UPDATE_SQL)
-        .bind(lease_until.to_sqlx())
-        .bind(worker_id)
-        .bind(job.id)
-        .execute(&mut **tx)
-        .await
-        .context("Failed to reserve next job")?;
+        // A crashed worker already consumed this row's final attempt when
+        // its lease was written. Reap it without executing the handler, then
+        // keep looking for a runnable row in the same reservation transaction.
+        if expired_claim && retries >= max_retries {
+            sqlx::query(PG_REAP_DEAD_SQL)
+                .bind(now.to_sqlx())
+                .bind(id)
+                .execute(&mut **tx)
+                .await
+                .context("Failed to reap exhausted expired job")?;
+            continue;
+        }
 
-    Ok(Some(job))
+        let mut job = ClaimedJob {
+            id,
+            job_type: row
+                .try_get("job_type")
+                .context("Failed to decode job type")?,
+            data: row.try_get("data").context("Failed to decode job data")?,
+            retries,
+        };
+
+        sqlx::query(PG_RESERVE_UPDATE_SQL)
+            .bind(lease_until.to_sqlx())
+            .bind(worker_id)
+            .bind(job.id)
+            .execute(&mut **tx)
+            .await
+            .context("Failed to reserve next job")?;
+        job.retries += 1;
+
+        return Ok(Some(job));
+    }
 }
 
 async fn delete_job(
@@ -726,6 +760,7 @@ mod tests {
         assert!(result.unwrap());
         let job = mid_run_job.expect("job should exist while it is running");
         assert_eq!(job.locked_by.as_deref(), Some("test-worker"));
+        assert_eq!(job.retries, 1, "claiming the lease consumes one attempt");
         // Lease extends roughly one visibility timeout into the future.
         let locked_until = job.locked_until.expect("claimed job must have a lease");
         assert!(locked_until > jiff::Timestamp::now());
@@ -840,6 +875,89 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_expired_final_attempt_is_reaped_without_running() {
+        static RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+        #[derive(serde::Deserialize)]
+        struct CountingJob {}
+
+        impl crate::worker::Job for CountingJob {
+            const NAME: &'static str = "counting";
+
+            fn run<'a>(
+                &'a self,
+                _app: &'a App,
+            ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
+                Box::pin(async move {
+                    RUNS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok(())
+                })
+            }
+        }
+
+        let test_app = TestApp::new().await;
+        let app = test_app.state.0.clone();
+        let db = app.database.pool();
+        let lease_expired = jiff::Timestamp::now()
+            .checked_sub(jiff::SignedDuration::from_secs(3600))
+            .unwrap();
+        insert_background_job(
+            db,
+            "counting",
+            "{}".to_string(),
+            jiff::Timestamp::now(),
+            Some(lease_expired),
+            Some("crashed-worker"),
+        )
+        .await
+        .unwrap();
+        sqlx::query("UPDATE background_jobs SET retries = 1 WHERE job_type = 'counting'")
+            .execute(db)
+            .await
+            .unwrap();
+
+        // A runnable row behind the exhausted one proves reaping continues
+        // the reservation scan instead of ending the poll early.
+        insert_background_job(
+            db,
+            "cleanup",
+            serde_json::to_string(&CleanupJob::new(1)).unwrap(),
+            jiff::Timestamp::now(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let old = jiff::Timestamp::now()
+            .checked_sub(jiff::SignedDuration::from_secs(86400 * 2))
+            .unwrap();
+        insert_rate_limit_bucket(db, "test:reaped-scan", "api_request", "reaped", 0, old)
+            .await
+            .unwrap();
+
+        RUNS.store(0, std::sync::atomic::Ordering::SeqCst);
+        let mut runner = Runner::new(app.clone())
+            .register::<CountingJob>()
+            .register_default_jobs()
+            .max_retries(1);
+        assert!(runner.run_once().await.unwrap());
+
+        assert!(find_rate_limit_bucket(db, "test:reaped-scan")
+            .await
+            .unwrap()
+            .is_none());
+        let job = background_job_by_type(db, "counting")
+            .await
+            .unwrap()
+            .expect("exhausted job should be kept for inspection");
+        assert_eq!(RUNS.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(job.retries, 1);
+        assert!(job.failed_at.is_some());
+        assert!(job.locked_until.is_none());
+        assert!(job.locked_by.is_none());
+    }
+
+    #[tokio::test]
     async fn test_worker_loop_enqueues_cleanup_job() {
         let test_app = TestApp::new().await;
         let app = test_app.state.0.clone();
@@ -856,6 +974,24 @@ mod tests {
         assert_eq!(jobs[0].queue, "maintenance");
         assert_eq!(jobs[0].retries, 0);
         assert!(jobs[0].locked_until.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_cleanup_insert_conflict_keeps_one_live_job() {
+        let test_app = TestApp::new().await;
+        let app = test_app.state.0.clone();
+
+        app.enqueue_job_on_queue("maintenance", CleanupJob::new(30), 0)
+            .await
+            .unwrap();
+        app.enqueue_job_on_queue("maintenance", CleanupJob::new(30), 0)
+            .await
+            .unwrap();
+
+        let jobs = background_jobs_by_type(app.database.pool(), "cleanup")
+            .await
+            .unwrap();
+        assert_eq!(jobs.len(), 1);
     }
 
     #[tokio::test]

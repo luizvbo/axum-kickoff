@@ -26,7 +26,8 @@
 
 use anyhow::Context;
 use bytes::Bytes;
-use std::path::{Path, PathBuf};
+use std::io::ErrorKind;
+use std::path::{Component, Path, PathBuf};
 use tracing::instrument;
 
 /// Storage configuration
@@ -123,6 +124,52 @@ fn safe_storage_path(base: &Path, input: &str) -> anyhow::Result<PathBuf> {
     Ok(full_path)
 }
 
+// shortcut: symlink validation is check-then-use; if untrusted local processes
+// can write the storage root, upgrade to openat-style no-follow file handles.
+async fn reject_symlink_components(base: &Path, input: &str) -> anyhow::Result<()> {
+    let mut current = base.to_path_buf();
+    for component in Path::new(input).components() {
+        let part = match component {
+            Component::Normal(part) => part,
+            Component::CurDir => continue,
+            _ => anyhow::bail!("Invalid storage path component"),
+        };
+        current.push(part);
+
+        match tokio::fs::symlink_metadata(&current).await {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                anyhow::bail!("Invalid storage path: symbolic links are not allowed")
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => break,
+            Err(error) => return Err(error).context("Failed to inspect storage path component"),
+        }
+    }
+    Ok(())
+}
+
+async fn checked_storage_path(base: &Path, input: &str) -> anyhow::Result<PathBuf> {
+    let path = safe_storage_path(base, input)?;
+    reject_symlink_components(base, input).await?;
+    Ok(path)
+}
+
+async fn write_temp_and_rename(
+    temp_path: &Path,
+    file_path: &Path,
+    bytes: Bytes,
+) -> anyhow::Result<()> {
+    if let Err(error) = tokio::fs::write(temp_path, bytes).await {
+        let _ = tokio::fs::remove_file(temp_path).await;
+        return Err(error).context("Failed to write temporary file");
+    }
+    if let Err(error) = tokio::fs::rename(temp_path, file_path).await {
+        let _ = tokio::fs::remove_file(temp_path).await;
+        return Err(error).context("Failed to replace file");
+    }
+    Ok(())
+}
+
 impl Storage {
     /// Create storage from configuration
     pub fn from_config(config: &StorageConfig) -> anyhow::Result<Self> {
@@ -165,7 +212,7 @@ impl Storage {
     /// Upload a file
     #[instrument(skip(self, bytes))]
     pub async fn upload(&self, path: &str, bytes: Bytes) -> anyhow::Result<()> {
-        let file_path = safe_storage_path(&self.base_path, path)?;
+        let file_path = checked_storage_path(&self.base_path, path).await?;
 
         // Create parent directories if they don't exist
         if let Some(parent) = file_path.parent() {
@@ -174,31 +221,17 @@ impl Storage {
                 .context("Failed to create parent directories")?;
         }
 
-        tokio::fs::write(&file_path, bytes)
-            .await
-            .context("Failed to write file")?;
-
-        Ok(())
-    }
-
-    /// Upload a file with custom content type
-    ///
-    /// Note: Local filesystem doesn't support content-type metadata.
-    /// This is a no-op for local storage but kept for API compatibility.
-    #[instrument(skip(self, bytes))]
-    pub async fn upload_with_content_type(
-        &self,
-        path: &str,
-        bytes: Bytes,
-        _content_type: &'static str,
-    ) -> anyhow::Result<()> {
-        self.upload(path, bytes).await
+        if file_path.file_name().is_none() {
+            anyhow::bail!("Invalid storage path: missing file name");
+        }
+        let temp_path = file_path.with_file_name(format!(".{}.tmp", uuid::Uuid::new_v4()));
+        write_temp_and_rename(&temp_path, &file_path, bytes).await
     }
 
     /// Download a file
     #[instrument(skip(self))]
     pub async fn download(&self, path: &str) -> anyhow::Result<Bytes> {
-        let file_path = safe_storage_path(&self.base_path, path)?;
+        let file_path = checked_storage_path(&self.base_path, path).await?;
         let data = tokio::fs::read(&file_path)
             .await
             .context("Failed to read file")?;
@@ -208,7 +241,7 @@ impl Storage {
     /// Delete a file
     #[instrument(skip(self))]
     pub async fn delete(&self, path: &str) -> anyhow::Result<()> {
-        let file_path = safe_storage_path(&self.base_path, path)?;
+        let file_path = checked_storage_path(&self.base_path, path).await?;
         tokio::fs::remove_file(&file_path)
             .await
             .context("Failed to delete file")?;
@@ -227,7 +260,7 @@ impl Storage {
             anyhow::bail!("Invalid storage prefix: resolves to the storage root");
         }
 
-        let prefix_path = safe_storage_path(&self.base_path, prefix)?;
+        let prefix_path = checked_storage_path(&self.base_path, prefix).await?;
         let mut deleted = Vec::new();
 
         if !prefix_path.exists() {
@@ -259,7 +292,14 @@ impl Storage {
                 .context("Failed to read directory entry")?
             {
                 let path = entry.path();
-                if path.is_dir() {
+                let file_type = entry
+                    .file_type()
+                    .await
+                    .context("Failed to inspect directory entry")?;
+                if file_type.is_symlink() {
+                    continue;
+                }
+                if file_type.is_dir() {
                     stack.push(path);
                 } else {
                     tokio::fs::remove_file(&path)
@@ -282,7 +322,7 @@ impl Storage {
     /// Check if a file exists
     #[instrument(skip(self))]
     pub async fn exists(&self, path: &str) -> anyhow::Result<bool> {
-        let file_path = safe_storage_path(&self.base_path, path)?;
+        let file_path = checked_storage_path(&self.base_path, path).await?;
         Ok(tokio::fs::try_exists(&file_path).await.unwrap_or(false))
     }
 
@@ -290,7 +330,7 @@ impl Storage {
     #[instrument(skip(self))]
     pub async fn list(&self, prefix: Option<&str>) -> anyhow::Result<Vec<String>> {
         let base_path = if let Some(prefix) = prefix {
-            safe_storage_path(&self.base_path, prefix)?
+            checked_storage_path(&self.base_path, prefix).await?
         } else {
             self.base_path.clone()
         };
@@ -315,12 +355,17 @@ impl Storage {
                 .context("Failed to read directory entry")?
             {
                 let path = entry.path();
-                if path.is_dir() {
+                let file_type = entry
+                    .file_type()
+                    .await
+                    .context("Failed to inspect directory entry")?;
+                if file_type.is_symlink() {
+                    continue;
+                }
+                if file_type.is_dir() {
                     stack.push(path);
-                } else {
-                    if let Ok(rel_path) = path.strip_prefix(&self.base_path) {
-                        files.push(rel_path.to_string_lossy().to_string());
-                    }
+                } else if let Ok(rel_path) = path.strip_prefix(&self.base_path) {
+                    files.push(rel_path.to_string_lossy().to_string());
                 }
             }
         }
@@ -401,17 +446,99 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_upload_with_content_type() {
+    async fn overwrite_returns_new_bytes() {
         let (storage, _temp_dir) = prepare_storage().await;
 
-        let bytes = Bytes::from_static(b"hello world");
         storage
-            .upload_with_content_type("test.json", bytes, "application/json")
+            .upload("test.txt", Bytes::from_static(b"old"))
+            .await
+            .unwrap();
+        storage
+            .upload("test.txt", Bytes::from_static(b"new"))
             .await
             .unwrap();
 
-        let files = storage.list(None).await.unwrap();
-        assert_eq!(files, vec!["test.json"]);
+        assert_eq!(storage.download("test.txt").await.unwrap().as_ref(), b"new");
+    }
+
+    #[tokio::test]
+    async fn failed_overwrite_preserves_old_bytes() {
+        let (storage, _temp_dir) = prepare_storage().await;
+        let final_path = storage.base_path().join("test.txt");
+        let missing_parent_temp = storage.base_path().join("missing/temp.tmp");
+        std::fs::write(&final_path, b"old").unwrap();
+
+        let result = write_temp_and_rename(
+            &missing_parent_temp,
+            &final_path,
+            Bytes::from_static(b"new"),
+        )
+        .await;
+
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&final_path).unwrap(), b"old");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn file_operations_reject_file_and_directory_symlinks() {
+        let (storage, _temp_dir) = prepare_storage().await;
+        let outside = TempDir::new().unwrap();
+        let outside_file = outside.path().join("outside.txt");
+        std::fs::write(&outside_file, b"outside").unwrap();
+
+        std::os::unix::fs::symlink(&outside_file, storage.base_path().join("linked.txt")).unwrap();
+        assert!(storage.download("linked.txt").await.is_err());
+        assert!(storage
+            .upload("linked.txt", Bytes::from_static(b"new"))
+            .await
+            .is_err());
+        assert!(storage.delete("linked.txt").await.is_err());
+        assert!(storage.exists("linked.txt").await.is_err());
+        assert_eq!(std::fs::read(&outside_file).unwrap(), b"outside");
+
+        std::os::unix::fs::symlink(outside.path(), storage.base_path().join("linked-dir")).unwrap();
+        assert!(storage.download("linked-dir/outside.txt").await.is_err());
+        assert!(storage
+            .upload("linked-dir/new.txt", Bytes::from_static(b"new"))
+            .await
+            .is_err());
+        assert!(storage.delete("linked-dir/outside.txt").await.is_err());
+        assert!(storage.exists("linked-dir/outside.txt").await.is_err());
+        assert!(storage.list(Some("linked-dir")).await.is_err());
+        assert!(storage.delete_all_with_prefix("linked-dir").await.is_err());
+        assert!(!outside.path().join("new.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn recursive_delete_does_not_follow_symlinked_directory() {
+        let (storage, _temp_dir) = prepare_storage().await;
+        let outside = TempDir::new().unwrap();
+        let outside_file = outside.path().join("keep.txt");
+        std::fs::write(&outside_file, b"keep").unwrap();
+
+        std::fs::create_dir(storage.base_path().join("uploads")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), storage.base_path().join("uploads/linked"))
+            .unwrap();
+
+        storage.delete_all_with_prefix("uploads/").await.unwrap();
+
+        assert_eq!(std::fs::read(&outside_file).unwrap(), b"keep");
+        assert!(!storage.base_path().join("uploads").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn recursive_list_does_not_descend_into_symlinked_directory() {
+        let (storage, _temp_dir) = prepare_storage().await;
+        let outside = TempDir::new().unwrap();
+        std::fs::write(outside.path().join("hidden.txt"), b"hidden").unwrap();
+        std::fs::create_dir(storage.base_path().join("uploads")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), storage.base_path().join("uploads/linked"))
+            .unwrap();
+
+        assert_eq!(storage.list(None).await.unwrap(), Vec::<String>::new());
     }
 
     #[tokio::test]

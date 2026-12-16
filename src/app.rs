@@ -6,7 +6,7 @@ use crate::db::Database;
 use crate::metrics::InstanceMetrics;
 {% endif %}use crate::rate_limiter::RateLimiter;
 use crate::storage::Storage;
-use crate::worker::Job;
+use crate::worker::{CleanupJob, Job};
 use secrecy::ExposeSecret;
 use std::sync::Arc;
 use std::time::Duration;
@@ -103,17 +103,29 @@ impl App {
         let data = serde_json::to_string(&job)?;
         let now = jiff::Timestamp::now();
 
-        sqlx::query(
-            "INSERT INTO background_jobs (queue, job_type, data, retries, priority, run_at, created_at) VALUES ($1, $2, $3, 0, $4, $5, $6)",
-        )
-        .bind(queue)
-        .bind(J::NAME)
-        .bind(data)
-        .bind(priority)
-        .bind(now.to_sqlx())
-        .bind(now.to_sqlx())
-        .execute(self.database.pool())
-        .await?;
+        // Migration 4 enforces one live cleanup per queue; make duplicate
+        // inserts a no-op instead of a database error.
+        let sql = if J::NAME == CleanupJob::NAME {
+            r#"
+                INSERT INTO background_jobs (queue, job_type, data, retries, priority, run_at, created_at)
+                VALUES ($1, $2, $3, 0, $4, $5, $6)
+                ON CONFLICT (queue)
+                WHERE job_type = 'cleanup' AND failed_at IS NULL
+                DO NOTHING
+            "#
+        } else {
+            "INSERT INTO background_jobs (queue, job_type, data, retries, priority, run_at, created_at) VALUES ($1, $2, $3, 0, $4, $5, $6)"
+        };
+
+        sqlx::query(sql)
+            .bind(queue)
+            .bind(J::NAME)
+            .bind(data)
+            .bind(priority)
+            .bind(now.to_sqlx())
+            .bind(now.to_sqlx())
+            .execute(self.database.pool())
+            .await?;
 
         Ok(())
     }

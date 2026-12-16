@@ -171,6 +171,7 @@ Migrations are handwritten SQL files directly under `migrations/`:
 migrations/1_initial.sql
 migrations/2_session_epoch.sql
 migrations/3_token_user_index.sql
+migrations/4_cleanup_singleton.sql
 ```
 
 The version prefix is an integer. Do not edit a migration after it has been applied anywhere shared; SQLx stores a checksum in `_sqlx_migrations` and will reject changed files.
@@ -214,7 +215,7 @@ without shipping the `migrations/` directory. `build.rs` ensures adding or chang
 
 Older template versions used Toasty's migration metadata. SQLx tracks state in its own `_sqlx_migrations` table, so a database already migrated by Toasty is not recognized as up to date and the initial `CREATE TABLE` migration will fail.
 
-For generated greenfield applications, use a fresh database. If you must preserve a production database whose schema already matches all three existing migrations, baseline it once with sqlx-cli:
+For generated greenfield applications, use a fresh database. If you must preserve a production database whose schema already matches migrations 1-3, baseline it once with sqlx-cli:
 
 ```bash
 # Marks the existing migrations as applied without running their SQL again.

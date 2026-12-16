@@ -201,12 +201,7 @@ async fn validate_token(state: &AppState, token_str: &str) -> Result<Authenticat
         .last_used_at
         .is_none_or(|ts| ts < now - jiff::SignedDuration::from_hours(1));
     if stale {
-        if let Err(e) = sqlx::query("UPDATE api_tokens SET last_used_at = $1 WHERE id = $2")
-            .bind(now.to_sqlx())
-            .bind(api_token.id)
-            .execute(state.0.database.pool())
-            .await
-        {
+        if let Err(e) = touch_api_token(state.0.database.pool(), api_token.id, now).await {
             tracing::warn!(error = %e, "Failed to update API token last_used_at");
         }
     }
@@ -216,6 +211,22 @@ async fn validate_token(state: &AppState, token_str: &str) -> Result<Authenticat
         token_id: api_token.id,
         api_token: Arc::new(api_token),
     })
+}
+
+async fn touch_api_token(
+    pool: &sqlx::PgPool,
+    token_id: i64,
+    now: jiff::Timestamp,
+) -> Result<u64, sqlx::Error> {
+    let result = sqlx::query(
+        "UPDATE api_tokens SET last_used_at = $1 WHERE id = $2 AND (last_used_at IS NULL OR last_used_at < $3)",
+    )
+    .bind(now.to_sqlx())
+    .bind(token_id)
+    .bind((now - jiff::SignedDuration::from_hours(1)).to_sqlx())
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected())
 }
 
 /// Enforce authentication at the point where a route requires it.
@@ -353,5 +364,35 @@ pub async fn require_login(
             }
             response
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::TestApp;
+
+    #[tokio::test]
+    async fn touch_api_token_writes_zero_rows_when_fresh() {
+        let app = TestApp::new().await;
+        let db = app.db().pool().clone();
+        let user = app
+            .user_builder("token_touch_user")
+            .build(&db)
+            .await
+            .unwrap();
+        let (token, _) = app
+            .token_builder(user.id, "token-touch")
+            .build(&db)
+            .await
+            .unwrap();
+
+        let now = jiff::Timestamp::now();
+        assert_eq!(touch_api_token(&db, token.id, now).await.unwrap(), 1);
+        let second_touch = now + jiff::SignedDuration::from_secs(1);
+        assert_eq!(
+            touch_api_token(&db, token.id, second_touch).await.unwrap(),
+            0
+        );
     }
 }

@@ -24,6 +24,154 @@ fn callback_uri(slug: &str, query: &str) -> String {
     format!("/api/v1/auth/{slug}/callback{query}")
 }
 
+fn session_data_from_set_cookie(
+    app: &TestApp,
+    set_cookie: &str,
+) -> std::collections::HashMap<String, String> {
+    use cookie::{Cookie, CookieJar};
+
+    let cookie_str = urlencoding::decode(set_cookie).unwrap().into_owned();
+    let cookie = Cookie::parse(cookie_str).unwrap();
+    let mut jar = CookieJar::new();
+    jar.add_original(Cookie::new(
+        cookie.name().to_string(),
+        cookie.value().to_string(),
+    ));
+    let verified = jar
+        .private(&app.state.session_key)
+        .get(crate::middleware::session::COOKIE_NAME)
+        .expect("response should contain a valid private session cookie");
+    crate::middleware::session::decode(verified)
+}
+
+#[tokio::test]
+async fn oauth_authorize_drops_overlong_redirect_but_keeps_handshake() {
+    let app = TestApp::new().await;
+    let Some(slug) = test_provider(&app).map(|p| p.spec.slug) else {
+        return;
+    };
+    let anon = AnonymousUser::new(app);
+    let too_long_redirect = format!("/{}", "a".repeat(1024));
+
+    let response = anon
+        .get::<()>(&format!(
+            "{}?redirect_to={}",
+            authorize_uri(slug),
+            too_long_redirect
+        ))
+        .await;
+    response.assert_status(StatusCode::SEE_OTHER);
+
+    let set_cookie = response
+        .headers()
+        .get("set-cookie")
+        .and_then(|h| h.to_str().ok())
+        .expect("No Set-Cookie header from authorize");
+    assert!(
+        set_cookie.len() < 4096,
+        "session cookie exceeds the usual browser budget: {} bytes",
+        set_cookie.len()
+    );
+    let session = session_data_from_set_cookie(anon.app(), set_cookie);
+    assert!(session.contains_key("oauth_state"));
+    assert!(session.contains_key("oauth_pkce_verifier"));
+    assert!(!session.contains_key("redirect_to"));
+}
+
+#[tokio::test]
+async fn new_oauth_attempt_clears_stale_redirect() {
+    let app = TestApp::new().await;
+    let Some(slug) = test_provider(&app).map(|p| p.spec.slug) else {
+        return;
+    };
+    let anon = AnonymousUser::new(app);
+
+    let first = anon
+        .get::<()>(&format!("{}?redirect_to=/dashboard", authorize_uri(slug)))
+        .await;
+    first.assert_status(StatusCode::SEE_OTHER);
+    let first_cookie = first
+        .headers()
+        .get("set-cookie")
+        .and_then(|h| h.to_str().ok())
+        .expect("No Set-Cookie header from first authorize");
+    let first_session = session_data_from_set_cookie(anon.app(), first_cookie);
+    assert_eq!(
+        first_session.get("redirect_to").map(String::as_str),
+        Some("/dashboard")
+    );
+    anon.update_session_cookie(first_cookie.to_string());
+
+    let second = anon.get::<()>(&authorize_uri(slug)).await;
+    second.assert_status(StatusCode::SEE_OTHER);
+    let second_cookie = second
+        .headers()
+        .get("set-cookie")
+        .and_then(|h| h.to_str().ok())
+        .expect("No Set-Cookie header from second authorize");
+    let second_session = session_data_from_set_cookie(anon.app(), second_cookie);
+    assert!(second_session.contains_key("oauth_state"));
+    assert!(!second_session.contains_key("redirect_to"));
+}
+
+#[derive(Clone)]
+struct LogCapture {
+    buffer: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+}
+
+impl std::io::Write for LogCapture {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.buffer.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogCapture {
+    type Writer = Self;
+
+    fn make_writer(&self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+#[tokio::test]
+async fn failed_oauth_callback_does_not_log_query_values() {
+    let app = TestApp::new().await;
+    let Some(slug) = test_provider(&app).map(|p| p.spec.slug) else {
+        return;
+    };
+    let capture = LogCapture {
+        buffer: Default::default(),
+    };
+    let buffer = capture.buffer.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(capture)
+        .with_ansi(false)
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let anon = AnonymousUser::new(app);
+    let response = anon
+        .get::<serde_json::Value>(&callback_uri(
+            slug,
+            "?code=secret_code_probe&state=secret_state_probe",
+        ))
+        .await;
+    response.assert_status(StatusCode::BAD_REQUEST);
+
+    let logs = String::from_utf8(buffer.lock().unwrap().clone()).unwrap();
+    assert!(
+        logs.contains("Client error response"),
+        "log capture saw no error-handler output: {logs}"
+    );
+    assert!(!logs.contains("secret_code_probe"), "logs: {logs}");
+    assert!(!logs.contains("secret_state_probe"), "logs: {logs}");
+}
+
 #[tokio::test]
 async fn oauth_authorize_redirects_to_provider() {
     let app = TestApp::new().await;

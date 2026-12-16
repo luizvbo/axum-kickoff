@@ -317,7 +317,6 @@ async fn debug_requests(
     // would leak Authorization and Cookie values into the logs.
     const LOGGED_HEADERS: &[header::HeaderName] = &[
         header::USER_AGENT,
-        header::REFERER,
         header::CONTENT_TYPE,
         header::ACCEPT,
         header::ORIGIN,
@@ -328,7 +327,7 @@ async fn debug_requests(
         .filter_map(|name| req.headers().get(name).map(|value| (name, value)))
         .collect();
 
-    tracing::debug!(method = %req.method(), uri = %req.uri(), ?headers, "Request");
+    tracing::debug!(method = %req.method(), uri = %req.uri().path(), ?headers, "Request");
 
     next.run(req).await
 }

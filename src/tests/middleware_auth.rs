@@ -528,6 +528,49 @@ async fn bumping_session_epoch_invalidates_outstanding_sessions() {
     response.assert_status(StatusCode::OK);
 }
 
+#[tokio::test]
+async fn stale_user_copy_cannot_rewind_session_epoch() {
+    let app = TestApp::new().await;
+    let db = app.db().pool().clone();
+    let user = app
+        .user_builder("stale_epoch_user")
+        .build(&db)
+        .await
+        .unwrap();
+    let mut current_copy = user.clone();
+    let mut stale_copy = user.clone();
+
+    // The database is ahead of both copies; the stale one is further behind.
+    sqlx::query("UPDATE users SET session_epoch = 7 WHERE id = $1")
+        .bind(user.id)
+        .execute(&db)
+        .await
+        .unwrap();
+    current_copy.session_epoch = 7;
+    stale_copy.session_epoch = 5;
+
+    stale_copy.bump_session_epoch(&db).await.unwrap();
+
+    let stored_epoch =
+        sqlx::query_scalar::<_, i32>("SELECT session_epoch FROM users WHERE id = $1")
+            .bind(user.id)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(stored_epoch, 8);
+    assert_eq!(stale_copy.session_epoch, 8);
+
+    current_copy.bump_session_epoch(&db).await.unwrap();
+    let stored_epoch =
+        sqlx::query_scalar::<_, i32>("SELECT session_epoch FROM users WHERE id = $1")
+            .bind(user.id)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(stored_epoch, 9);
+    assert_eq!(current_copy.session_epoch, 9);
+}
+
 /// `verify_origin` must check *every* Origin header value: a second smuggled
 /// value must not hide behind an allowed first one.
 #[tokio::test]

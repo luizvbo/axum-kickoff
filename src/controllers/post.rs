@@ -19,6 +19,8 @@ use crate::util::errors::{bad_request, db_error, not_found, AppResult};
 use crate::util::pagination::resolve as resolve_pagination;
 use crate::util::{path_id, ApiResponse};
 
+const MAX_POST_CONTENT_BYTES: usize = 64 * 1024;
+
 /// Request body for creating a new post
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct CreatePostRequest {
@@ -184,6 +186,9 @@ pub async fn create_post(
     if req.content.trim().is_empty() {
         return Err(bad_request("Content cannot be empty"));
     }
+    if req.content.len() > MAX_POST_CONTENT_BYTES {
+        return Err(bad_request("Content cannot exceed 64 KiB"));
+    }
 
     let post = Post::new(user_id, req.title, req.content);
 
@@ -251,6 +256,9 @@ pub async fn update_post(
     }
     if req.content.trim().is_empty() {
         return Err(bad_request("Content cannot be empty"));
+    }
+    if req.content.len() > MAX_POST_CONTENT_BYTES {
+        return Err(bad_request("Content cannot exceed 64 KiB"));
     }
 
     let post = sqlx::query_as::<_, Post>(

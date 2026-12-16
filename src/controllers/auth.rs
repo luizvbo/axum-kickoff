@@ -32,6 +32,7 @@ const SESSION_OAUTH_STATE: &str = "oauth_state";
 const SESSION_OAUTH_PKCE_VERIFIER: &str = "oauth_pkce_verifier";
 const SESSION_OAUTH_PROVIDER: &str = "oauth_provider";
 const SESSION_REDIRECT_TO: &str = "redirect_to";
+const MAX_REDIRECT_TO_BYTES: usize = 1024;
 
 /// OAuth authorize query parameters
 #[derive(Debug, Deserialize)]
@@ -122,13 +123,15 @@ pub async fn oauth_authorize(
         provider.spec.slug.to_string(),
     );
 
-    // Store redirect URL in session (validate to prevent open redirect)
+    // Every new attempt owns the handoff state: an invalid or missing value
+    // must not leave a redirect behind from an abandoned attempt.
+    session.remove(SESSION_REDIRECT_TO);
     if let Some(redirect_to) = query.redirect_to {
         // Validate redirect URL: must be relative or start with allowed domain
         if is_valid_redirect(&redirect_to, &config.domain_name) {
             session.insert(SESSION_REDIRECT_TO.to_string(), redirect_to);
         } else {
-            tracing::warn!("Invalid redirect URL provided: {}", redirect_to);
+            tracing::warn!("Ignoring invalid redirect URL");
         }
     }
 
@@ -164,8 +167,6 @@ pub async fn oauth_callback(
     if let Some(error) = &query.error {
         tracing::warn!(
             provider = %provider.spec.slug,
-            error = %error,
-            error_description = query.error_description.as_deref().unwrap_or_default(),
             "OAuth callback returned an error"
         );
         return Err(bad_request(match error.as_str() {
@@ -301,7 +302,7 @@ pub async fn oauth_callback(
 
     // Validate redirect URL before using it
     if !is_valid_redirect(&redirect_to, &config.domain_name) {
-        tracing::warn!("Invalid redirect URL in session: {}", redirect_to);
+        tracing::warn!("Ignoring invalid redirect URL in session");
         return Ok(Redirect::to("/"));
     }
 
@@ -488,15 +489,27 @@ fn is_valid_redirect(url: &str, _domain_name: &str) -> bool {
         return false;
     }
 
+    // Keep the encrypted session cookie inside the usual 4 KiB browser
+    // budget after OAuth handshake state and encryption overhead are added.
+    if url.len() > MAX_REDIRECT_TO_BYTES {
+        return false;
+    }
+
     // Reject backslashes: browsers normalize `/\evil.com` to `//evil.com`,
     // turning a "relative" path into a protocol-relative external redirect.
     if url.contains('\\') {
         return false;
     }
 
-    // The value lands in a `Location` header. Control characters or
-    // non-ASCII input make `HeaderValue` construction fail inside
-    // `Redirect::to` — a 500 raised *after* the session was established.
+    // HTAB is valid in HTTP header values but stripped by URL parsers, so
+    // `/\t/evil.com` can become external even though it starts with `/`.
+    if url.bytes().any(|byte| byte.is_ascii_control()) {
+        return false;
+    }
+
+    // The value lands in a `Location` header. Non-ASCII input makes
+    // `HeaderValue` construction fail inside `Redirect::to` — a 500 raised
+    // *after* the session was established.
     if !url.is_ascii() || axum::http::HeaderValue::from_str(url).is_err() {
         return false;
     }
@@ -565,9 +578,18 @@ mod tests {
         // Raw CR/LF or other control bytes would break `Location` header
         // construction mid-flow (a 500 after login already happened).
         assert!(!is_valid_redirect("/\r\nHeader: x", "localhost"));
+        assert!(!is_valid_redirect("/\t/evil.com", "localhost"));
         assert!(!is_valid_redirect("/café", "localhost"));
         // Percent-encoded input is fine — it stays opaque ASCII in the header.
         assert!(is_valid_redirect("/%0d%0a", "localhost"));
+    }
+
+    #[test]
+    fn test_is_valid_redirect_enforces_length_boundary() {
+        let longest_ok = format!("/{}", "a".repeat(MAX_REDIRECT_TO_BYTES - 1));
+        let too_long = format!("/{}", "a".repeat(MAX_REDIRECT_TO_BYTES));
+        assert!(is_valid_redirect(&longest_ok, "localhost"));
+        assert!(!is_valid_redirect(&too_long, "localhost"));
     }
 
     #[test]
