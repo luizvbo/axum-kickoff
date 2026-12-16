@@ -49,6 +49,8 @@ Use this checklist when deploying {{project-name}} to production.
 - [ ] Configure appropriate rate limits for production
 - [ ] Set `RATE_LIMITER_API_REQUEST_RATE_SECONDS` and `BURST`
 - [ ] Configure `RATE_LIMITER_LOGIN_ATTEMPT` limits
+- [ ] Rate-limit protected API traffic at the reverse proxy/edge before it reaches Axum; the in-app per-user limiter is not a substitute for edge protection against junk bearer tokens
+- [ ] Ensure clients cannot bypass the proxy and reach Axum directly
 - [ ] Consider Redis for distributed rate limiting (if needed)
 - [ ] Test rate limiting behavior
 
@@ -94,7 +96,7 @@ dependency is no longer in the lockfile or has a fixed release.
 - [ ] Set up gzip/brotli compression
 - [ ] Configure request timeouts
 - [ ] Set up proxy headers (X-Forwarded-For, X-Forwarded-Proto)
-- [ ] Configure rate limiting at proxy level (optional)
+- [ ] Configure proxy/edge rate limiting for protected API traffic
 
 ### Storage
 - [ ] Configure storage backend for production

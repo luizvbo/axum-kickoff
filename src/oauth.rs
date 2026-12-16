@@ -29,8 +29,7 @@ pub struct OAuthProviderSpec {
     /// Environment variable holding the OAuth client secret.
     pub client_secret_env: &'static str,
     /// Environment variable optionally overriding the callback URL. When
-    /// unset it defaults to
-    /// `<scheme>://<DOMAIN_NAME>:<PORT>/api/v1/auth/<slug>/callback`.
+    /// unset it defaults to `<PUBLIC_BASE_URL>/api/v1/auth/<slug>/callback`.
     pub redirect_uri_env: &'static str,
     /// Maps the provider's userinfo JSON to a normalized [`OAuthProfile`].
     /// Returns `None` when required fields are missing.

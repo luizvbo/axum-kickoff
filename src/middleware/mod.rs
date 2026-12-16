@@ -231,7 +231,9 @@ fn determine_limited_action(
         // Anonymous reads on the public API are throttled per client IP; the
         // mutating variants below `/api/v1/posts` are protected routes and
         // keep the generic `ApiRequest` budget.
-        (&http::Method::GET, p) if p == "/api/v1/posts" || p.starts_with("/api/v1/posts/") => {
+        (&http::Method::GET, p) | (&http::Method::HEAD, p)
+            if p == "/api/v1/posts" || p.starts_with("/api/v1/posts/") =>
+        {
             LimitedAction::PublicApiRead
         }
         _ => LimitedAction::ApiRequest,

@@ -213,6 +213,9 @@ Optional CDN prefix for generating public URLs. If set, file URLs will use this 
 ## Rate Limiting Configuration
 
 Rate limiting uses a token bucket algorithm. Configure limits per action type.
+In production, also rate-limit protected API traffic at the reverse proxy/edge
+and prevent direct access to Axum: the in-app per-user limiter does not stop
+unauthenticated junk bearer tokens before token validation reaches PostgreSQL.
 
 ### API Request Rate Limiting
 

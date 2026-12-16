@@ -158,6 +158,38 @@ async fn public_api_reads_are_rate_limited() {
 }
 
 #[tokio::test]
+async fn head_public_api_reads_share_get_rate_limit_bucket() {
+    use crate::rate_limiter::{LimitedAction, RateLimiterConfig};
+
+    let mut config = TestApp::test_config();
+    config.rate_limiter_config.insert(
+        LimitedAction::PublicApiRead,
+        RateLimiterConfig {
+            rate: std::time::Duration::from_secs(60),
+            burst: 1,
+        },
+    );
+    config.rate_limiter_config.insert(
+        LimitedAction::ApiRequest,
+        RateLimiterConfig {
+            rate: std::time::Duration::from_secs(1),
+            burst: 1_000,
+        },
+    );
+
+    let app = TestApp::with_config(config).await;
+    let anon = AnonymousUser::new(app);
+
+    let response = anon.get::<serde_json::Value>("/api/v1/posts").await;
+    response.assert_status(StatusCode::OK);
+
+    // HEAD executes the same database-backed read as GET, so it consumes the
+    // same bucket rather than the much larger generic API budget.
+    let response = anon.head::<serde_json::Value>("/api/v1/posts").await;
+    response.assert_status(StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
 async fn health_check_succeeds_without_session() {
     let app = TestApp::new().await;
     let anon = AnonymousUser::new(app);

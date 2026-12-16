@@ -4,7 +4,7 @@ use axum::http::request::Parts;
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, patch, post};
 use axum::Router;
-use http::{Method, StatusCode};
+use http::{header, Method, StatusCode};
 use serde::Serialize;
 use tower_http::services::ServeDir;
 use utoipa::OpenApi;
@@ -238,10 +238,17 @@ pub fn build_axum_router(state: AppState) -> Router<()> {
     // Sensitive public routes - OAuth flow endpoints are rate limited to
     // protect the authentication handshake from abuse. The `{provider}` path
     // segment is validated against the configured providers inside the
-    // handlers.
+    // handlers. HEAD is explicit because Axum otherwise runs GET handlers for
+    // it; these GET handlers mutate session state and exchange callback codes.
     let rate_limited_router = Router::new()
-        .route("/api/v1/auth/{provider}/authorize", get(oauth_authorize))
-        .route("/api/v1/auth/{provider}/callback", get(oauth_callback))
+        .route(
+            "/api/v1/auth/{provider}/authorize",
+            get(oauth_authorize).head(oauth_head_method_not_allowed),
+        )
+        .route(
+            "/api/v1/auth/{provider}/callback",
+            get(oauth_callback).head(oauth_head_method_not_allowed),
+        )
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
             rate_limit,
@@ -317,6 +324,10 @@ pub fn build_axum_router(state: AppState) -> Router<()> {
             }
         })
         .with_state(state)
+}
+
+async fn oauth_head_method_not_allowed() -> Response {
+    (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "GET")]).into_response()
 }
 
 async fn home(ctx: PageContext) -> impl IntoResponse {

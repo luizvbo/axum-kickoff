@@ -6,6 +6,8 @@
 //! configured provider — every provider shares the same generic handlers.
 
 use crate::config::OAuthProviderConfig;
+use crate::oauth::{OAuthProfile, OAuthProviderSpec};
+use crate::tests::log_capture::LogCapture;
 use crate::tests::{AnonymousUser, CookieUser, RequestHelper, TestApp};
 use crate::Env;
 use http::StatusCode;
@@ -22,6 +24,77 @@ fn authorize_uri(slug: &str) -> String {
 
 fn callback_uri(slug: &str, query: &str) -> String {
     format!("/api/v1/auth/{slug}/callback{query}")
+}
+
+fn parse_fake_profile(body: &serde_json::Value) -> Option<OAuthProfile> {
+    Some(OAuthProfile {
+        provider_user_id: body.get("id")?.as_str()?.to_owned(),
+        login: body.get("login")?.as_str()?.to_owned(),
+        name: body
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
+        email: body
+            .get("email")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
+        avatar_url: body
+            .get("avatar_url")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
+    })
+}
+
+/// Start a loopback OAuth provider and return its test-only static spec.
+/// Production provider specs are static; leaking one tiny spec in the test
+/// process is the smallest injection point and avoids redesigning that config.
+async fn start_fake_oauth_provider() -> &'static OAuthProviderSpec {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("failed to bind fake OAuth provider");
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+
+    let provider = axum::Router::new()
+        .route(
+            "/token",
+            axum::routing::post(|| async {
+                axum::Json(serde_json::json!({
+                    "access_token": "fake-access-token",
+                    "token_type": "Bearer",
+                    "expires_in": 3600
+                }))
+            }),
+        )
+        .route(
+            "/userinfo",
+            axum::routing::get(|| async {
+                axum::Json(serde_json::json!({
+                    "id": "fake-provider-user-1",
+                    "login": "fake_oauth_user",
+                    "name": "Fake OAuth User",
+                    "email": "fake@example.com",
+                    "avatar_url": "https://example.com/avatar.png"
+                }))
+            }),
+        );
+    tokio::spawn(async move {
+        axum::serve(listener, provider).await.unwrap();
+    });
+
+    let leak = |value: String| -> &'static str { Box::leak(value.into_boxed_str()) };
+    Box::leak(Box::new(OAuthProviderSpec {
+        slug: "fake",
+        display_name: "Fake OAuth",
+        authorize_url: leak(format!("{base_url}/authorize")),
+        token_url: leak(format!("{base_url}/token")),
+        userinfo_url: leak(format!("{base_url}/userinfo")),
+        scopes: &[],
+        client_id_env: "FAKE_CLIENT_ID",
+        client_secret_env: "FAKE_CLIENT_SECRET",
+        redirect_uri_env: "FAKE_REDIRECT_URI",
+        parse_profile: parse_fake_profile,
+    }))
 }
 
 fn session_data_from_set_cookie(
@@ -114,30 +187,6 @@ async fn new_oauth_attempt_clears_stale_redirect() {
     assert!(!second_session.contains_key("redirect_to"));
 }
 
-#[derive(Clone)]
-struct LogCapture {
-    buffer: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
-}
-
-impl std::io::Write for LogCapture {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.buffer.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogCapture {
-    type Writer = Self;
-
-    fn make_writer(&self) -> Self::Writer {
-        self.clone()
-    }
-}
-
 #[tokio::test]
 async fn failed_oauth_callback_does_not_log_query_values() {
     let app = TestApp::new().await;
@@ -170,6 +219,31 @@ async fn failed_oauth_callback_does_not_log_query_values() {
     );
     assert!(!logs.contains("secret_code_probe"), "logs: {logs}");
     assert!(!logs.contains("secret_state_probe"), "logs: {logs}");
+}
+
+#[tokio::test]
+async fn oauth_head_requests_return_405_without_handshake_side_effects() {
+    let app = TestApp::new().await;
+    let anon = AnonymousUser::new(app);
+
+    for path in [
+        "/api/v1/auth/test/authorize",
+        "/api/v1/auth/test/callback?code=test_code&state=test_state",
+    ] {
+        let response = anon.head::<()>(path).await;
+        response.assert_status(StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(
+            response
+                .headers()
+                .get("allow")
+                .and_then(|h| h.to_str().ok()),
+            Some("GET")
+        );
+        assert!(
+            response.headers().get("set-cookie").is_none(),
+            "HEAD {path} must not mutate the session"
+        );
+    }
 }
 
 #[tokio::test]
@@ -369,6 +443,69 @@ async fn oauth_callback_rejects_provider_mismatch() {
         "Expected 'provider mismatch' but got: {}",
         body
     );
+}
+
+#[tokio::test]
+async fn oauth_successful_roundtrip_authenticates_session() {
+    let spec = start_fake_oauth_provider().await;
+    let mut config = TestApp::test_config();
+    let redirect_uri = format!(
+        "{}/api/v1/auth/{}/callback",
+        config.public_base_url, spec.slug
+    );
+    config.oauth_providers = vec![OAuthProviderConfig {
+        spec,
+        client_id: "fake-client-id".to_string(),
+        client_secret: secrecy::SecretString::from("fake-client-secret"),
+        redirect_uri,
+    }];
+    let app = TestApp::with_config(config).await;
+    let anon = AnonymousUser::new(app);
+
+    let authorize_response = anon.get::<()>(&authorize_uri(spec.slug)).await;
+    authorize_response.assert_status(StatusCode::SEE_OTHER);
+    let location = authorize_response
+        .headers()
+        .get("location")
+        .and_then(|h| h.to_str().ok())
+        .expect("authorize should redirect to the fake provider");
+    let provider_url = url::Url::parse(location).expect("invalid authorize redirect");
+    let state = provider_url
+        .query_pairs()
+        .find(|(key, _)| key == "state")
+        .map(|(_, value)| value.into_owned())
+        .expect("authorize redirect should carry OAuth state");
+    let authorize_cookie = authorize_response
+        .headers()
+        .get("set-cookie")
+        .and_then(|h| h.to_str().ok())
+        .expect("authorize should set the OAuth session cookie");
+    anon.update_session_cookie(authorize_cookie.to_string());
+
+    let callback_query = format!("?code=fake-code&state={}", urlencoding::encode(&state));
+    let callback_response = anon
+        .get::<()>(&callback_uri(spec.slug, &callback_query))
+        .await;
+    callback_response.assert_status(StatusCode::SEE_OTHER);
+    let callback_cookie = callback_response
+        .headers()
+        .get("set-cookie")
+        .and_then(|h| h.to_str().ok())
+        .expect("callback should update the authenticated session cookie");
+    anon.update_session_cookie(callback_cookie.to_string());
+
+    let (provider, provider_user_id, login): (String, String, String) = sqlx::query_as(
+        "SELECT provider, provider_user_id, login FROM users WHERE provider = 'fake'",
+    )
+    .fetch_one(anon.app().db().pool())
+    .await
+    .expect("callback should create the fake OAuth user");
+    assert_eq!(provider, "fake");
+    assert_eq!(provider_user_id, "fake-provider-user-1");
+    assert_eq!(login, "fake_oauth_user");
+
+    let response = anon.get::<serde_json::Value>("/api/v1/tokens").await;
+    response.assert_status(StatusCode::OK);
 }
 
 #[tokio::test]

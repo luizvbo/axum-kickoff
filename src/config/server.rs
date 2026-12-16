@@ -527,21 +527,19 @@ where
     Ok(result)
 }
 
-/// Derive the public base URL when `PUBLIC_BASE_URL` is unset. The port is
-/// omitted when it is the scheme default (443/https, 80/http): production is
-/// assumed to sit behind a TLS-terminating proxy, so leaking `:8888` into
-/// OAuth callback URLs would break provider registration — and exact-match
-/// providers reject redundant `:443`/`:80` suffixes too.
+/// Derive the public base URL when `PUBLIC_BASE_URL` is unset. Production is
+/// assumed to sit behind a TLS-terminating proxy on the default HTTPS port, so
+/// the listener port never appears in the public URL. Development/test keeps
+/// the listener port, except for the scheme-default port because exact-match
+/// OAuth providers reject redundant `:80` suffixes.
 fn default_public_base_url(env: &Env, domain_name: &str, port: u16) -> String {
-    let (scheme, default_port) = if *env == Env::Production {
-        ("https", 443)
+    if *env == Env::Production {
+        return format!("https://{domain_name}");
+    }
+    if port == 80 {
+        format!("http://{domain_name}")
     } else {
-        ("http", 80)
-    };
-    if port == default_port {
-        format!("{scheme}://{domain_name}")
-    } else {
-        format!("{scheme}://{domain_name}:{port}")
+        format!("http://{domain_name}:{port}")
     }
 }
 
@@ -876,6 +874,10 @@ mod tests {
         let mut vars: Vec<(&'static str, Option<&'static str>)> = vec![
             ("APP_ENV", Some("test")),
             ("DEV_DOCKER", None),
+            ("HOST", None),
+            ("PORT", None),
+            ("DOMAIN_NAME", None),
+            ("PUBLIC_BASE_URL", None),
             ("SESSION_KEY", Some("test-session-key")),
             ("WEB_ALLOWED_ORIGINS", Some("http://localhost:3000")),
             ("BLOCKED_IPS", None),
@@ -994,11 +996,18 @@ mod tests {
 
     #[test]
     fn test_default_public_base_url() {
-        // Scheme-default ports are omitted: exact-match providers reject them.
+        // Production sits behind TLS termination on the default HTTPS port;
+        // the internal listener port is not part of the public URL.
         assert_eq!(
             default_public_base_url(&Env::Production, "example.com", 443),
             "https://example.com"
         );
+        assert_eq!(
+            default_public_base_url(&Env::Production, "example.com", 8888),
+            "https://example.com"
+        );
+        // Scheme-default development ports are omitted: exact-match providers
+        // reject redundant `:80` suffixes.
         assert_eq!(
             default_public_base_url(&Env::Development, "localhost", 80),
             "http://localhost"
@@ -1007,10 +1016,36 @@ mod tests {
             default_public_base_url(&Env::Development, "localhost", 8888),
             "http://localhost:8888"
         );
-        assert_eq!(
-            default_public_base_url(&Env::Production, "example.com", 8443),
-            "https://example.com:8443"
-        );
+    }
+
+    #[test]
+    fn test_from_environment_preserves_explicit_public_base_url_port() {
+        let _guard = ENV_LOCK.lock();
+        let mut vars = base_env();
+        vars.retain(|(k, _)| {
+            !matches!(
+                *k,
+                "APP_ENV"
+                    | "SESSION_KEY"
+                    | "PUBLIC_BASE_URL"
+                    | "DOMAIN_NAME"
+                    | "PORT"
+                    | "METRICS_TOKEN"
+            )
+        });
+        vars.push(("APP_ENV", Some("production")));
+        vars.push((
+            "SESSION_KEY",
+            Some("test-session-key-that-is-long-enough-for-production-and-not-the-sample"),
+        ));
+        vars.push(("PUBLIC_BASE_URL", Some("https://example.com:8443")));
+        vars.push(("DOMAIN_NAME", Some("internal.example.com")));
+        vars.push(("PORT", Some("8888")));
+        vars.push(("METRICS_TOKEN", Some("test-metrics-token")));
+        with_env(vars, || {
+            let config = Server::from_environment().unwrap();
+            assert_eq!(config.public_base_url, "https://example.com:8443");
+        });
     }
 
     #[test]

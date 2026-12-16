@@ -621,6 +621,11 @@ via your reverse proxy or hit the origin directly. Restricting inbound traffic
 to your proxy's addresses at the firewall is the only enforcement, so don't
 skip this step.
 
+Rate-limit protected API traffic at the reverse proxy or edge before forwarding
+it to Axum. The app's per-user limiter remains useful, but unknown bearer
+tokens reach token validation (and PostgreSQL) before it runs, so it is not a
+substitute for edge protection against unauthenticated junk tokens.
+
 ### Fail2Ban
 
 Install and configure Fail2Ban:

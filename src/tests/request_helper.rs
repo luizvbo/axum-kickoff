@@ -75,6 +75,12 @@ pub trait RequestHelper {
         self.run(request).await
     }
 
+    /// Make a HEAD request
+    async fn head<T>(&self, path: &str) -> Response<T> {
+        let request = self.request_builder(Method::HEAD, path);
+        self.run(request).await
+    }
+
     /// Make a POST request with a JSON body
     async fn post<T>(&self, path: &str, body: impl Serialize) -> Response<T> {
         let json_body = serde_json::to_string(&body).expect("Failed to serialize body");

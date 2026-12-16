@@ -40,6 +40,7 @@ pub mod block_traffic;
 pub mod builders;
 pub mod error_responses;
 pub mod examples;
+pub(crate) mod log_capture;
 {% if metrics %}#[cfg(feature = "metrics")]
 pub mod metrics;
 {% endif %}pub mod middleware;

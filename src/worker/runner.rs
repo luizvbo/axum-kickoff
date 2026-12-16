@@ -30,7 +30,7 @@ use anyhow::Context;
 use jiff_sqlx::ToSqlx;
 use sqlx::Row;
 use tokio::time::sleep;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use crate::app::App;
@@ -441,36 +441,59 @@ impl Runner {
             }
         };
 
-        if let Err(e) = finalize_result {
-            let _ = finalize_tx.rollback().await;
-            return Err(e);
-        }
+        let finalized = match finalize_result {
+            Ok(finalized) => finalized,
+            Err(e) => {
+                let _ = finalize_tx.rollback().await;
+                return Err(e);
+            }
+        };
 
         finalize_tx
             .commit()
             .await
             .context("Failed to commit worker finalization transaction")?;
 
-        match result {
-            Ok(()) => {
-                info!(job_id = %job.id, job_type = %job.job_type, "Job completed");
+        if !finalized {
+            match result {
+                Ok(()) => {
+                    warn!(
+                        job_id = %job.id,
+                        job_type = %job.job_type,
+                        "Job finalization skipped; worker no longer owns job"
+                    );
+                }
+                Err(e) => {
+                    warn!(
+                        job_id = %job.id,
+                        job_type = %job.job_type,
+                        error = ?e,
+                        "Job finalization skipped; worker no longer owns job"
+                    );
+                }
             }
-            Err(e) if job.retries + 1 >= self.max_retries => {
-                error!(
-                    job_id = %job.id,
-                    job_type = %job.job_type,
-                    attempts = job.retries,
-                    error = ?e,
-                    "Job exhausted retries; marked dead"
-                );
-            }
-            Err(e) => {
-                info!(
-                    job_id = %job.id,
-                    job_type = %job.job_type,
-                    error = ?e,
-                    "Job failed, rescheduled"
-                );
+        } else {
+            match result {
+                Ok(()) => {
+                    info!(job_id = %job.id, job_type = %job.job_type, "Job completed");
+                }
+                Err(e) if job.retries >= self.max_retries => {
+                    error!(
+                        job_id = %job.id,
+                        job_type = %job.job_type,
+                        attempts = job.retries,
+                        error = ?e,
+                        "Job exhausted retries; marked dead"
+                    );
+                }
+                Err(e) => {
+                    info!(
+                        job_id = %job.id,
+                        job_type = %job.job_type,
+                        error = ?e,
+                        "Job failed, rescheduled"
+                    );
+                }
             }
         }
 
@@ -571,14 +594,14 @@ async fn delete_job(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     id: i64,
     worker_id: &str,
-) -> anyhow::Result<()> {
-    sqlx::query(PG_DELETE_SQL)
+) -> anyhow::Result<bool> {
+    let result = sqlx::query(PG_DELETE_SQL)
         .bind(id)
         .bind(worker_id)
         .execute(&mut **tx)
         .await
         .context("Failed to delete completed job")?;
-    Ok(())
+    Ok(result.rows_affected() > 0)
 }
 
 async fn update_job(
@@ -586,30 +609,30 @@ async fn update_job(
     id: i64,
     worker_id: &str,
     next_run: jiff::Timestamp,
-) -> anyhow::Result<()> {
-    sqlx::query(PG_RETRY_SQL)
+) -> anyhow::Result<bool> {
+    let result = sqlx::query(PG_RETRY_SQL)
         .bind(next_run.to_sqlx())
         .bind(id)
         .bind(worker_id)
         .execute(&mut **tx)
         .await
         .context("Failed to reschedule failed job")?;
-    Ok(())
+    Ok(result.rows_affected() > 0)
 }
 
 async fn mark_job_dead(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     id: i64,
     worker_id: &str,
-) -> anyhow::Result<()> {
-    sqlx::query(PG_DEAD_SQL)
+) -> anyhow::Result<bool> {
+    let result = sqlx::query(PG_DEAD_SQL)
         .bind(jiff::Timestamp::now().to_sqlx())
         .bind(id)
         .bind(worker_id)
         .execute(&mut **tx)
         .await
         .context("Failed to mark exhausted job as dead")?;
-    Ok(())
+    Ok(result.rows_affected() > 0)
 }
 
 fn compute_retry_time(now: jiff::Timestamp, retries: i32) -> jiff::Timestamp {
@@ -632,6 +655,7 @@ mod tests {
         background_job_by_type, background_jobs_by_type, find_rate_limit_bucket,
         insert_background_job, insert_rate_limit_bucket,
     };
+    use crate::tests::log_capture::LogCapture;
     use crate::tests::test_app::TestApp;
     use crate::worker::CleanupJob;
 
@@ -955,6 +979,160 @@ mod tests {
         assert!(job.failed_at.is_some());
         assert!(job.locked_until.is_none());
         assert!(job.locked_by.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_attempt_before_max_retries_logs_retry_not_dead() {
+        let capture = LogCapture {
+            buffer: Default::default(),
+        };
+        let buffer = capture.buffer.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(capture)
+            .with_ansi(false)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let test_app = TestApp::new().await;
+        let app = test_app.state.0.clone();
+        let db = app.database.pool();
+        insert_background_job(
+            db,
+            "boundary-retry",
+            "{}".to_string(),
+            jiff::Timestamp::now(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        // The reservation consumes one attempt, so a row already at 23 retries
+        // is running attempt 24 of a 25-attempt budget.
+        sqlx::query("UPDATE background_jobs SET retries = 23 WHERE job_type = 'boundary-retry'")
+            .execute(db)
+            .await
+            .unwrap();
+
+        let mut runner = Runner::new(app.clone()).max_retries(25);
+        assert!(runner.run_once().await.unwrap());
+
+        let job = background_job_by_type(db, "boundary-retry")
+            .await
+            .unwrap()
+            .expect("attempt 24 must be rescheduled, not marked dead");
+        assert_eq!(job.retries, 24);
+        assert!(job.failed_at.is_none());
+        assert!(job.locked_until.is_none());
+        assert!(job.locked_by.is_none());
+
+        let logs = String::from_utf8(buffer.lock().unwrap().clone()).unwrap();
+        assert!(
+            logs.lines()
+                .any(|line| line.contains("Job failed, rescheduled")
+                    && line.contains("boundary-retry")),
+            "logs: {logs}"
+        );
+        assert!(
+            !logs
+                .lines()
+                .any(|line| line.contains("marked dead") && line.contains("boundary-retry")),
+            "logs: {logs}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_stolen_lease_finalization_logs_ownership_warning() {
+        static STARTED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+        static RELEASE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+        #[derive(serde::Deserialize)]
+        struct StolenLeaseJob {}
+
+        impl crate::worker::Job for StolenLeaseJob {
+            const NAME: &'static str = "stolen-lease";
+
+            fn run<'a>(
+                &'a self,
+                _app: &'a App,
+            ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
+                Box::pin(async move {
+                    STARTED.notify_one();
+                    RELEASE.notified().await;
+                    Err(anyhow::anyhow!("stolen lease probe failure"))
+                })
+            }
+        }
+
+        let capture = LogCapture {
+            buffer: Default::default(),
+        };
+        let buffer = capture.buffer.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(capture)
+            .with_ansi(false)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let test_app = TestApp::new().await;
+        let app = test_app.state.0.clone();
+        let db = app.database.pool();
+        insert_background_job(
+            db,
+            "stolen-lease",
+            "{}".to_string(),
+            jiff::Timestamp::now(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let mut runner = Runner::new(app.clone())
+            .register::<StolenLeaseJob>()
+            .worker_id("first-worker");
+        let steal_lease = async {
+            STARTED.notified().await;
+            let new_lease = jiff::Timestamp::now()
+                .checked_add(jiff::SignedDuration::from_secs(600))
+                .unwrap();
+            let update_result = sqlx::query(
+                "UPDATE background_jobs SET locked_by = 'other-worker', locked_until = $1 WHERE job_type = 'stolen-lease'",
+            )
+            .bind(new_lease.to_sqlx())
+            .execute(db)
+            .await;
+            RELEASE.notify_one();
+            update_result.unwrap();
+        };
+
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(runner.run_once(), steal_lease)
+        })
+        .await
+        .expect("stolen-lease job timed out");
+        assert!(result.unwrap());
+
+        let job = background_job_by_type(db, "stolen-lease")
+            .await
+            .unwrap()
+            .expect("stolen job should remain in the queue");
+        assert_eq!(job.locked_by.as_deref(), Some("other-worker"));
+        assert!(job.failed_at.is_none());
+
+        let logs = String::from_utf8(buffer.lock().unwrap().clone()).unwrap();
+        assert!(
+            logs.lines().any(|line| line.contains("no longer owns job")
+                && line.contains("stolen-lease")
+                && line.contains("stolen lease probe failure")),
+            "logs: {logs}"
+        );
+        assert!(
+            !logs
+                .lines()
+                .any(|line| line.contains("Job failed, rescheduled")
+                    && line.contains("stolen-lease")),
+            "logs: {logs}"
+        );
     }
 
     #[tokio::test]
