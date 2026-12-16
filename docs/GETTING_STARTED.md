@@ -140,7 +140,7 @@ Use the output as your `SESSION_KEY` in `.env`.
 
 ### 5. Run Database Migrations
 
-{{project-name}} uses Toasty ORM for database management. Create the development database if it does not exist, then apply the embedded migrations:
+{{project-name}} uses SQLx for database access. Create the development database if it does not exist, then apply the embedded migrations:
 
 ```bash
 createdb {{crate_name}}
@@ -295,8 +295,12 @@ Metrics will be available at `/metrics`.
 ### Database Operations
 
 ```bash
-# Run database migrations (generate, apply, snapshot, ...)
-cargo run --bin {{project-name}} -- migrate migration generate
+# Apply database migrations
+sqlx migrate run
+# or: cargo run --bin {{project-name}} -- migrate
+
+# Create a new migration file during development
+sqlx migrate add my_change
 
 # Open a PostgreSQL shell
 psql postgresql://postgres:postgres@localhost:5432/{{crate_name}}
@@ -368,6 +372,6 @@ chmod 755 ./uploads
 ## Additional Resources
 
 - [Axum Documentation](https://docs.rs/axum/)
-- [Toasty Documentation](https://github.com/stepchowfun/toasty)
+- [SQLx Documentation](https://github.com/launchbadge/sqlx)
 - [HTMX Documentation](https://htmx.org/docs/)
 - [Alpine.js Documentation](https://alpinejs.dev/)

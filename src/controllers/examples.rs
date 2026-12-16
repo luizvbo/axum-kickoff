@@ -112,7 +112,7 @@ pub async fn contact_submit(
     }
 
     // In a real app, you would save to database here
-    // let mut db = state.database.db_clone();
+    // let pool = state.database.pool();
     // ... save contact message ...
 
     // Return success partial

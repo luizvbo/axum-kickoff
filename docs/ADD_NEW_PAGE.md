@@ -79,12 +79,12 @@ pub async fn about_page(
     ctx: PageContext,
     State(state): State<AppState>,
 ) -> AppResult<impl IntoResponse> {
-    let mut db = state.0.database.db_clone();
-    let user_count = User::filter(User::fields().is_active().eq(true))
-        .count()
-        .exec(&mut db)
-        .await
-        .map_err(db_error)?;
+    let user_count = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM users WHERE is_active = true",
+    )
+    .fetch_one(state.0.database.pool())
+    .await
+    .map_err(db_error)?;
 
     Ok(HtmlTemplate::new(AboutTemplate {
         ctx,

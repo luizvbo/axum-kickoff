@@ -74,34 +74,10 @@ Use this checklist when deploying {{project-name}} to production.
   `Cargo.lock` before each release, and re-check when dependencies are
   updated (CI's `deps` job does this for the default render)
 
-**Known advisories in the shipped lockfile.** These are transitive
-dependencies with no safe upgrade available yet. Track them upstream and
-re-check after each `cargo update`:
-
-- `lru` 0.16.4: RUSTSEC-2026-0253 (unsound: potential use-after-free in
-  `LruCache::pop()`). Transitive via `toasty-core`/`toasty-cli`. Reported as
-  a warning by `cargo deny`/`cargo audit`. Resolution requires a `toasty`
-  release that bumps `lru`.
-- `mysql_async` 0.37.0: yanked from crates.io. It is present in the
-  lockfile via `toasty-driver-mysql`, but this
-  template never enables the MySQL driver, so the crate is never compiled into
-  the binary. The warning can be treated as cosmetic.
-- `rustls-pemfile` 2.2.0: RUSTSEC-2025-0134 (unmaintained, not a known
-  vulnerability). Transitive via `toasty-driver-postgresql`, which is only
-  included because PostgreSQL is the database backend.
-  There is no safe upgrade: `toasty` must first migrate to the PEM support
-  in `rustls-pki-types`. Until then, `cargo deny check` fails on it. If you
-  accept the risk of an unmaintained parser wrapper, silence it in
-  `deny.toml`:
-
-  ```toml
-  [advisories]
-  ignore = [
-      # Unmaintained, not vulnerable: transitive via toasty-driver-postgresql.
-      # Remove once toasty migrates to rustls-pki-types' PemObject.
-      "RUSTSEC-2025-0134",
-  ]
-  ```
+Advisory exceptions, when needed, live in `deny.toml` and
+`.cargo/audit.toml` with a short reason. Treat those entries as temporary:
+re-check them after every dependency update and remove any ignore whose
+dependency is no longer in the lockfile or has a fixed release.
 
 ## Infrastructure
 

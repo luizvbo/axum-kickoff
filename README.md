@@ -7,7 +7,7 @@ This repository **is** the template. Its sources contain Liquid placeholders and
 ## What you get
 
 - **Modern Stack**: Axum 0.8 with Tokio async runtime
-- **Database**: Toasty ORM with PostgreSQL
+- **Database**: SQLx with PostgreSQL
 - **Authentication**: OAuth sign-in (GitHub, Google, Facebook, selectable at generation), session-based auth, and scoped API tokens
 - **Frontend**: Server-side rendering with Askama, HTMX, and Alpine.js
 - **Security**: Comprehensive middleware (security headers, rate limiting, CSRF, etc.)
@@ -98,5 +98,5 @@ at your option.
 
 - Inspired by the [crates.io](https://github.com/rust-lang/crates.io) backend implementation
 - Built with [Axum](https://github.com/tokio-rs/axum) and [Tokio](https://tokio.rs)
-- Uses [Toasty](https://github.com/stepchowfun/toasty) for database ORM
+- Uses [SQLx](https://github.com/launchbadge/sqlx) for PostgreSQL access
 - Frontend powered by [HTMX](https://htmx.org) and [Alpine.js](https://alpinejs.dev)

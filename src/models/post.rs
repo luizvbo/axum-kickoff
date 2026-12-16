@@ -4,18 +4,16 @@
 //! This serves as an example of how to build a complete CRUD feature
 //! with the template.
 
-use toasty::Model;
+use sqlx::postgres::PgRow;
+use sqlx::Row;
 
-#[derive(Debug, Model)]
+#[derive(Debug)]
 pub struct Post {
     /// Primary key - auto-generated
-    #[key]
-    #[auto]
-    pub id: u64,
+    pub id: i64,
 
     /// Foreign key to the user who created the post
-    #[index]
-    pub user_id: u64,
+    pub user_id: i64,
 
     /// Post title
     pub title: String,
@@ -33,9 +31,23 @@ pub struct Post {
     pub updated_at: jiff::Timestamp,
 }
 
+impl<'r> sqlx::FromRow<'r, PgRow> for Post {
+    fn from_row(row: &'r PgRow) -> sqlx::Result<Self> {
+        Ok(Self {
+            id: row.try_get("id")?,
+            user_id: row.try_get("user_id")?,
+            title: row.try_get("title")?,
+            content: row.try_get("content")?,
+            published: row.try_get("published")?,
+            created_at: super::timestamp(row, "created_at")?,
+            updated_at: super::timestamp(row, "updated_at")?,
+        })
+    }
+}
+
 impl Post {
     /// Create a new post
-    pub fn new(user_id: u64, title: String, content: String) -> Self {
+    pub fn new(user_id: i64, title: String, content: String) -> Self {
         let now = jiff::Timestamp::now();
         Self {
             id: 0, // Will be auto-generated

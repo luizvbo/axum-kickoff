@@ -30,6 +30,19 @@ DATABASE_URL=postgresql://user:password@host:port/database
 
 **Default:** `postgresql://postgres:postgres@localhost:5432/{{crate_name}}` in development and test. `DATABASE_URL` is required in production.
 
+Optional PostgreSQL connection overrides:
+
+```bash
+# PostgreSQL application_name visible in pg_stat_activity
+# DATABASE_APPLICATION_NAME={{project-name}}
+
+# PostgreSQL statement_timeout (default: 30s)
+# DATABASE_STATEMENT_TIMEOUT=30s
+
+# PostgreSQL sslmode; use verify-full with a trusted CA in production
+# DATABASE_SSLMODE=verify-full
+```
+
 ### Session Key
 
 ```bash

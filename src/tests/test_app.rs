@@ -145,12 +145,12 @@ impl TestApp {
     }
 
     /// Create a new API token builder
-    pub fn token_builder(&self, user_id: u64, name: &str) -> ApiTokenBuilder {
+    pub fn token_builder(&self, user_id: i64, name: &str) -> ApiTokenBuilder {
         ApiTokenBuilder::new(user_id, name)
     }
 
     /// Create a new post builder
-    pub fn post_builder(&self, user_id: u64, title: &str) -> PostBuilder {
+    pub fn post_builder(&self, user_id: i64, title: &str) -> PostBuilder {
         PostBuilder::new(user_id, title)
     }
 }

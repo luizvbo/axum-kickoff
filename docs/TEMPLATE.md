@@ -149,23 +149,11 @@ this checkout.
 
 ## PostgreSQL migration set
 
-Migration SQL is PostgreSQL-specific and lives in `migrations/`, with the
-usual Toasty layout (`migrations/*.sql`, `snapshots/*.toml`, `history.toml`).
-`Toasty.toml` points `migration.path` at that directory unconditionally.
+Migration SQL is PostgreSQL-specific and lives directly in `migrations/` using
+SQLx's `<version>_<description>.sql` naming. The files are embedded with
+`sqlx::migrate!()`; `build.rs` makes Cargo notice added or edited files.
+Migrations are handwritten in the template, so there is no schema snapshot or
+generation step to keep in sync.
 
-Tests never touch these files: `src/tests/test_db.rs` calls
-`Db::push_schema()`, which creates tables inside each test's isolated
-PostgreSQL schema.
-
-When the schema in `src/models/` changes, regenerate the set: render a
-scratch project, wipe its migration dir, run `migrate migration generate`
-against a PostgreSQL `DATABASE_URL` (the database may be empty — `generate`
-only needs the driver to render DDL), then copy the generated dir over
-`migrations/` here:
-
-```bash
-cargo generate --path . --name tmpgen --destination /tmp --vcs none
-cd /tmp/tmpgen && rm -rf migrations \
-    && DATABASE_URL="postgresql://…" cargo run -- migrate migration generate
-# copy /tmp/tmpgen/migrations/ over migrations/
-```
+Tests run the same embedded migrations inside each test's isolated PostgreSQL
+schema (`src/tests/test_db.rs`).

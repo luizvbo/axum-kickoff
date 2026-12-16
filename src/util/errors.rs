@@ -328,22 +328,26 @@ impl<E: std::error::Error + Send + 'static> AppError for E {
     }
 }
 
-/// Map a Toasty database error to an appropriate HTTP error.
+/// Map a SQLx database error to an appropriate HTTP error.
 ///
-/// - Record-not-found / row-missing -> 404
-/// - Pool timeout / acquire error -> 503
+/// - Row-not-found -> 404
+/// - Pool/connection errors -> 503
 /// - Other DB errors -> 500 (and Sentry if enabled, via `tracing::error`)
-pub fn db_error(error: toasty::Error) -> Box<dyn AppError> {
-    if error.is_record_not_found() || error.is_invalid_record_count() {
-        return not_found();
+pub fn db_error(error: sqlx::Error) -> Box<dyn AppError> {
+    match error {
+        sqlx::Error::RowNotFound => not_found(),
+        sqlx::Error::PoolTimedOut
+        | sqlx::Error::PoolClosed
+        | sqlx::Error::Io(_)
+        | sqlx::Error::Tls(_) => {
+            tracing::error!(error = %error, "Database connection unavailable");
+            service_unavailable()
+        }
+        other => {
+            tracing::error!(error = %other, "Database error");
+            server_error("Internal server error")
+        }
     }
-
-    if error.is_connection_pool() || error.is_connection_lost() {
-        return service_unavailable();
-    }
-
-    tracing::error!("Database error: {}", error);
-    server_error("Internal server error")
 }
 
 /// Log an error internally and return a generic 500 error to the client.
@@ -360,8 +364,8 @@ pub fn internal_error<E: std::fmt::Display>(error: E) -> Box<dyn AppError> {
 /// This is useful for converting errors from external libraries into
 /// application-specific errors that can be returned to clients.
 pub fn convert_error<E: std::error::Error + Send + Sync + 'static>(error: E) -> Box<dyn AppError> {
-    // Note: Toasty database errors should be mapped with `db_error` so that
-    // record-not-found and pool errors are converted to the correct status.
+    // Note: SQLx database errors should be mapped with `db_error` so that
+    // row-not-found and pool errors are converted to the correct status.
     internal_error(error)
 }
 
@@ -463,25 +467,21 @@ mod tests {
     }
 
     #[test]
-    fn test_toasty_error_mapping() {
-        let record_not_found = toasty::Error::record_not_found("table=users key={id: 123}");
+    fn test_sqlx_error_mapping() {
         assert_eq!(
-            db_error(record_not_found).response().status(),
+            db_error(sqlx::Error::RowNotFound).response().status(),
             StatusCode::NOT_FOUND
         );
 
-        let pool_error = toasty::Error::connection_pool(std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            "pool exhausted",
-        ));
         assert_eq!(
-            db_error(pool_error).response().status(),
+            db_error(sqlx::Error::PoolTimedOut).response().status(),
             StatusCode::SERVICE_UNAVAILABLE
         );
 
-        let other = toasty::Error::invalid_schema("unknown column");
         assert_eq!(
-            db_error(other).response().status(),
+            db_error(sqlx::Error::ColumnNotFound("unknown".into()))
+                .response()
+                .status(),
             StatusCode::INTERNAL_SERVER_ERROR
         );
     }

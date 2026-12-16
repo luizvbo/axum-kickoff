@@ -7,7 +7,7 @@ This section contains practical guides for common tasks when building with {{pro
 ### Adding Features
 
 - **[Add a New Page](ADD_NEW_PAGE.md)** - Learn how to add a new page with routing, handlers, and templates
-- **[Add a New Model](ADD_NEW_MODEL.md)** - Learn how to create database models using Toasty ORM
+- **[Add a New Model](ADD_NEW_MODEL.md)** - Learn how to create database models using SQLx
 - **[Add a Protected Route](ADD_PROTECTED_ROUTE.md)** - Learn how to require authentication for routes
 - **[Add an HTMX Form](ADD_HTMX_FORM.md)** - Learn how to create forms with CSRF protection and partial updates
 
@@ -19,7 +19,7 @@ This section contains practical guides for common tasks when building with {{pro
 
 ### Creating a new feature
 1. Define your model in `src/models/`
-2. Run `cargo run --bin {{project-name}} -- migrate migration generate` to generate database code
+2. Add a migration with `sqlx migrate add <name>` and write the schema SQL
 3. Create a controller in `src/controllers/`
 4. Add routes in `src/router.rs`
 5. Create templates in `templates/`
@@ -44,10 +44,8 @@ This section contains practical guides for common tasks when building with {{pro
 pub async fn list_items(
     State(state): State<AppState>,
 ) -> AppResult<impl IntoResponse> {
-    let mut db = state.0.database.db_clone();
-
-    let items = Item::all()
-        .exec(&mut db)
+    let items = sqlx::query_as::<_, Item>("SELECT * FROM items ORDER BY id DESC")
+        .fetch_all(state.0.database.pool())
         .await
         .map_err(db_error)?;
 
@@ -61,13 +59,14 @@ pub async fn create_item(
     State(state): State<AppState>,
     Json(req): Json<CreateItemRequest>,
 ) -> AppResult<impl IntoResponse> {
-    let mut db = state.0.database.db_clone();
+    use jiff_sqlx::ToSqlx;
 
-    let item = toasty::create!(Item {
-        name: req.name,
-        created_at: jiff::Timestamp::now(),
-    })
-    .exec(&mut db)
+    let item = sqlx::query_as::<_, Item>(
+        "INSERT INTO items (name, created_at) VALUES ($1, $2) RETURNING *",
+    )
+    .bind(req.name)
+    .bind(jiff::Timestamp::now().to_sqlx())
+    .fetch_one(state.0.database.pool())
     .await
     .map_err(db_error)?;
 
@@ -77,8 +76,9 @@ pub async fn create_item(
 
 ### Filtering data
 ```rust
-let items = Item::filter(Item::fields().user_id().eq(user_id))
-    .exec(&mut db)
+let items = sqlx::query_as::<_, Item>("SELECT * FROM items WHERE user_id = $1")
+    .bind(user_id)
+    .fetch_all(state.0.database.pool())
     .await?;
 ```
 

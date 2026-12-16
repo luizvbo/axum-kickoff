@@ -3,28 +3,25 @@
 //! Provides API token management with scoped permissions.
 
 use serde::{Deserialize, Serialize};
-use toasty::Model;
+use sqlx::postgres::PgRow;
+use sqlx::Row;
 
 use crate::util::HashedToken;
 
 /// API token model for database storage
-#[derive(Debug, Model, Serialize)]
+#[derive(Debug, Serialize)]
 pub struct ApiToken {
     /// Primary key - auto-generated
-    #[key]
-    #[auto]
-    pub id: u64,
+    pub id: i64,
 
     /// Foreign key to the user. Indexed: tokens are listed and revoked by
     /// owner on every token-management request.
-    #[index]
-    pub user_id: u64,
+    pub user_id: i64,
 
     /// The name of the token
     pub name: String,
 
     /// Hashed token value (SHA-256)
-    #[unique]
     pub token: Vec<u8>,
 
     /// The date and time when the token was created
@@ -46,10 +43,27 @@ pub struct ApiToken {
     pub expired_at: Option<jiff::Timestamp>,
 }
 
+impl<'r> sqlx::FromRow<'r, PgRow> for ApiToken {
+    fn from_row(row: &'r PgRow) -> sqlx::Result<Self> {
+        Ok(Self {
+            id: row.try_get("id")?,
+            user_id: row.try_get("user_id")?,
+            name: row.try_get("name")?,
+            token: row.try_get("token")?,
+            created_at: super::timestamp(row, "created_at")?,
+            last_used_at: super::optional_timestamp(row, "last_used_at")?,
+            revoked: row.try_get("revoked")?,
+            resource_scopes: row.try_get("resource_scopes")?,
+            action_scopes: row.try_get("action_scopes")?,
+            expired_at: super::optional_timestamp(row, "expired_at")?,
+        })
+    }
+}
+
 impl ApiToken {
     /// Create a new API token
     pub fn new(
-        user_id: u64,
+        user_id: i64,
         name: String,
         hashed_token: HashedToken,
         resource_scopes: Option<Vec<ResourceScope>>,

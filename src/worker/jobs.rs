@@ -4,9 +4,8 @@ use std::future::Future;
 use std::pin::Pin;
 
 use anyhow::Context;
+use jiff_sqlx::ToSqlx;
 use serde::{Deserialize, Serialize};
-use toasty::sql;
-use toasty::stmt::Value;
 
 use crate::app::App;
 use crate::db::Database;
@@ -79,12 +78,10 @@ async fn cleanup_old_rate_limit_buckets(
         .checked_sub(max_age)
         .unwrap_or(jiff::Timestamp::UNIX_EPOCH);
 
-    let mut db = database.db_clone();
-
     for sql in DELETE_SQLS {
-        sql::statement(sql)
-            .bind(Value::Timestamp(cutoff))
-            .exec(&mut db)
+        sqlx::query(sql)
+            .bind(cutoff.to_sqlx())
+            .execute(database.pool())
             .await
             .context("Failed to clean up stale rows")?;
     }
@@ -107,7 +104,7 @@ const DELETE_SQLS: [&str; 4] = [
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::RateLimitBucket;
+    use crate::tests::builders::{find_rate_limit_bucket, insert_rate_limit_bucket};
     use crate::tests::test_app::TestApp;
 
     /// A `max_age_days` that overflows `i64 * 86400` must not delete anything:
@@ -118,15 +115,15 @@ mod tests {
         let test_app = TestApp::new().await;
         let database = test_app.state.0.database.clone();
 
-        let mut db = database.db_clone();
-        toasty::create!(RateLimitBucket {
-            bucket_key: "api_request:1.2.3.4".to_string(),
-            action: "api_request".to_string(),
-            bucket_id: "1.2.3.4".to_string(),
-            tokens: 3,
-            last_refill: jiff::Timestamp::now(),
-        })
-        .exec(&mut db)
+        let db = database.pool();
+        insert_rate_limit_bucket(
+            db,
+            "api_request:1.2.3.4",
+            "api_request",
+            "1.2.3.4",
+            3,
+            jiff::Timestamp::now(),
+        )
         .await
         .unwrap();
 
@@ -134,15 +131,9 @@ mod tests {
             .await
             .unwrap();
 
-        let found = RateLimitBucket::filter(
-            RateLimitBucket::fields()
-                .bucket_key()
-                .eq("api_request:1.2.3.4".to_string()),
-        )
-        .first()
-        .exec(&mut db)
-        .await
-        .unwrap();
+        let found = find_rate_limit_bucket(db, "api_request:1.2.3.4")
+            .await
+            .unwrap();
         assert!(found.is_some(), "bucket must survive a huge max_age_days");
     }
 
@@ -153,51 +144,32 @@ mod tests {
         let test_app = TestApp::new().await;
         let database = test_app.state.0.database.clone();
 
-        let mut db = database.db_clone();
+        let db = database.pool();
         let old = jiff::Timestamp::now()
             .checked_sub(jiff::SignedDuration::from_secs(86400 * 10))
             .unwrap();
-        toasty::create!(RateLimitBucket {
-            bucket_key: "api_request:stale".to_string(),
-            action: "api_request".to_string(),
-            bucket_id: "stale".to_string(),
-            tokens: 0,
-            last_refill: old,
-        })
-        .exec(&mut db)
-        .await
-        .unwrap();
-        toasty::create!(RateLimitBucket {
-            bucket_key: "api_request:fresh".to_string(),
-            action: "api_request".to_string(),
-            bucket_id: "fresh".to_string(),
-            tokens: 0,
-            last_refill: jiff::Timestamp::now(),
-        })
-        .exec(&mut db)
+        insert_rate_limit_bucket(db, "api_request:stale", "api_request", "stale", 0, old)
+            .await
+            .unwrap();
+        insert_rate_limit_bucket(
+            db,
+            "api_request:fresh",
+            "api_request",
+            "fresh",
+            0,
+            jiff::Timestamp::now(),
+        )
         .await
         .unwrap();
 
         cleanup_old_rate_limit_buckets(&database, 5).await.unwrap();
 
-        let stale = RateLimitBucket::filter(
-            RateLimitBucket::fields()
-                .bucket_key()
-                .eq("api_request:stale".to_string()),
-        )
-        .first()
-        .exec(&mut db)
-        .await
-        .unwrap();
-        let fresh = RateLimitBucket::filter(
-            RateLimitBucket::fields()
-                .bucket_key()
-                .eq("api_request:fresh".to_string()),
-        )
-        .first()
-        .exec(&mut db)
-        .await
-        .unwrap();
+        let stale = find_rate_limit_bucket(db, "api_request:stale")
+            .await
+            .unwrap();
+        let fresh = find_rate_limit_bucket(db, "api_request:fresh")
+            .await
+            .unwrap();
         assert!(stale.is_none());
         assert!(fresh.is_some());
     }

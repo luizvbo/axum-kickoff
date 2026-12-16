@@ -226,7 +226,7 @@ impl RequestHelper for AnonymousUser {
 /// User authenticated via session cookie
 pub struct CookieUser {
     app: super::test_app::TestApp,
-    user_id: u64,
+    user_id: i64,
     session_key: cookie::Key,
     /// `session_epoch` stamped into the encoded cookie, matching
     /// `User::session_epoch` at login time
@@ -238,7 +238,7 @@ pub struct CookieUser {
 impl CookieUser {
     /// Create a new cookie-authenticated user whose cookie carries
     /// `session_epoch = 0`, matching freshly built test users.
-    pub fn new(app: super::test_app::TestApp, user_id: u64, session_key: cookie::Key) -> Self {
+    pub fn new(app: super::test_app::TestApp, user_id: i64, session_key: cookie::Key) -> Self {
         Self::with_epoch(app, user_id, session_key, 0)
     }
 
@@ -247,7 +247,7 @@ impl CookieUser {
     /// `User::bump_session_epoch`.
     pub fn with_epoch(
         app: super::test_app::TestApp,
-        user_id: u64,
+        user_id: i64,
         session_key: cookie::Key,
         session_epoch: i32,
     ) -> Self {
@@ -266,7 +266,7 @@ impl CookieUser {
     }
 
     /// Get the user ID
-    pub fn user_id(&self) -> u64 {
+    pub fn user_id(&self) -> i64 {
         self.user_id
     }
 
@@ -408,7 +408,7 @@ impl RequestHelper for TokenUser {
 /// key to match the verification done by the middleware on every request.
 pub fn encode_session_header(
     session_key: &cookie::Key,
-    user_id: u64,
+    user_id: i64,
     session_epoch: i32,
 ) -> String {
     use crate::middleware::session::SESSION_EPOCH;

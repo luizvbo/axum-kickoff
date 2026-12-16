@@ -15,3 +15,9 @@ pub use errors::{
 pub use oauth::ReqwestClient;
 pub use response::{response, ApiResponse};
 pub use token::{HashedToken, InvalidTokenError, PlainToken};
+
+/// Convert an unsigned path/extracted ID to PostgreSQL's signed BIGINT.
+/// Values above `i64::MAX` cannot exist as database IDs.
+pub fn path_id(id: u64) -> AppResult<i64> {
+    i64::try_from(id).map_err(|_| bad_request("ID out of range"))
+}

@@ -9,6 +9,7 @@ use axum::http::request::Parts;
 use axum::http::StatusCode;
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Redirect, Response};
+use jiff_sqlx::ToSqlx;
 
 use crate::app::AppState;
 use crate::middleware::SessionExtension;
@@ -32,15 +33,15 @@ use subtle::ConstantTimeEq;
 ///     CurrentUserId(user_id): CurrentUserId,
 ///     State(state): State<AppState>,
 /// ) -> AppResult<HtmlTemplate<DashboardTemplate>> {
-///     let user = User::filter(User::fields().id().eq(user_id))
-///         .first()
-///         .exec(&mut state.0.database.db_clone())
+///     let user = sqlx::query_as::<_, User>("SELECT * FROM users WHERE id = $1")
+///         .bind(user_id)
+///         .fetch_one(state.0.database.pool())
 ///         .await?;
 ///     Ok(HtmlTemplate::new(DashboardTemplate { user }))
 /// }
 /// ```
 #[derive(Debug, Clone, Copy)]
-pub struct CurrentUserId(pub u64);
+pub struct CurrentUserId(pub i64);
 
 impl<S: Send + Sync> FromRequestParts<S> for CurrentUserId {
     type Rejection = BoxedAppError;
@@ -64,7 +65,7 @@ impl<S: Send + Sync> FromRequestParts<S> for CurrentUserId {
             .ok_or_else(|| unauthorized("Not logged in"))?;
 
         let user_id = user_id
-            .parse::<u64>()
+            .parse::<i64>()
             .map_err(|_| unauthorized("Invalid session"))?;
 
         Ok(CurrentUserId(user_id))
@@ -89,7 +90,7 @@ impl<S: Send + Sync> FromRequestParts<S> for CurrentUserId {
 /// }
 /// ```
 #[derive(Debug, Clone, Copy)]
-pub struct OptionalCurrentUserId(pub Option<u64>);
+pub struct OptionalCurrentUserId(pub Option<i64>);
 
 impl<S: Send + Sync> FromRequestParts<S> for OptionalCurrentUserId {
     type Rejection = BoxedAppError;
@@ -106,7 +107,7 @@ impl<S: Send + Sync> FromRequestParts<S> for OptionalCurrentUserId {
         let session = parts.extensions.get::<SessionExtension>();
 
         let user_id = match session.and_then(|s| s.get("user_id")) {
-            Some(id) => id.parse::<u64>().ok(),
+            Some(id) => id.parse::<i64>().ok(),
             None => None,
         };
 
@@ -149,7 +150,7 @@ pub async fn authenticate(
         .extensions()
         .get::<SessionExtension>()
         .and_then(|s| s.get("user_id"))
-        .and_then(|s| s.parse::<u64>().ok())
+        .and_then(|s| s.parse::<i64>().ok())
     {
         req.extensions_mut().insert(CurrentUserId(user_id));
         req.extensions_mut()
@@ -163,18 +164,12 @@ async fn validate_token(state: &AppState, token_str: &str) -> Result<Authenticat
     let hashed_token =
         HashedToken::parse(token_str).map_err(|_| unauthorized("Invalid API token").response())?;
 
-    let mut db = state.0.database.db_clone();
-
-    let mut api_token = ApiToken::filter(
-        ApiToken::fields()
-            .token()
-            .eq(hashed_token.as_bytes().to_vec()),
-    )
-    .first()
-    .exec(&mut db)
-    .await
-    .map_err(|e| crate::util::errors::db_error(e).response())?
-    .ok_or_else(|| unauthorized("Invalid API token").response())?;
+    let api_token = sqlx::query_as::<_, ApiToken>("SELECT * FROM api_tokens WHERE token = $1")
+        .bind(hashed_token.as_bytes())
+        .fetch_optional(state.0.database.pool())
+        .await
+        .map_err(|e| crate::util::errors::db_error(e).response())?
+        .ok_or_else(|| unauthorized("Invalid API token").response())?;
 
     let stored_hash: &[u8] = api_token.token.as_slice();
     let provided_hash: &[u8] = hashed_token.as_bytes();
@@ -188,9 +183,12 @@ async fn validate_token(state: &AppState, token_str: &str) -> Result<Authenticat
 
     // Verify the owning user is active and not locked before treating the
     // token as valid.
-    let user = User::get_by_id(&mut db, api_token.user_id)
+    let user = sqlx::query_as::<_, User>("SELECT * FROM users WHERE id = $1")
+        .bind(api_token.user_id)
+        .fetch_optional(state.0.database.pool())
         .await
-        .map_err(|_| unauthorized("Invalid API token").response())?;
+        .map_err(|e| crate::util::errors::db_error(e).response())?
+        .ok_or_else(|| unauthorized("Invalid API token").response())?;
     if !user.is_active || user.is_locked() {
         return Err(forbidden("Account is not active").response());
     }
@@ -203,9 +201,10 @@ async fn validate_token(state: &AppState, token_str: &str) -> Result<Authenticat
         .last_used_at
         .is_none_or(|ts| ts < now - jiff::SignedDuration::from_hours(1));
     if stale {
-        let last_used_at = Some(now);
-        if let Err(e) = toasty::update!(api_token { last_used_at })
-            .exec(&mut db)
+        if let Err(e) = sqlx::query("UPDATE api_tokens SET last_used_at = $1 WHERE id = $2")
+            .bind(now.to_sqlx())
+            .bind(api_token.id)
+            .execute(state.0.database.pool())
             .await
         {
             tracing::warn!(error = %e, "Failed to update API token last_used_at");
@@ -258,24 +257,27 @@ async fn enforce_authentication(state: &AppState, req: &mut Request) -> Result<(
             req.extensions()
                 .get::<SessionExtension>()
                 .and_then(|s| s.get("user_id"))
-                .and_then(|s| s.parse::<u64>().ok())
+                .and_then(|s| s.parse::<i64>().ok())
         });
 
     let Some(user_id) = user_id else {
         return Err(unauthorized("Not logged in").response());
     };
 
-    let mut db = state.0.database.db_clone();
-    match User::get_by_id(&mut db, user_id).await {
-        Ok(user) if !user.is_active => Err(forbidden("Account is not active").response()),
-        Ok(user) if user.is_locked() => {
+    match sqlx::query_as::<_, User>("SELECT * FROM users WHERE id = $1")
+        .bind(user_id)
+        .fetch_optional(state.0.database.pool())
+        .await
+    {
+        Ok(Some(user)) if !user.is_active => Err(forbidden("Account is not active").response()),
+        Ok(Some(user)) if user.is_locked() => {
             let reason = user
                 .account_lock_reason
                 .clone()
                 .unwrap_or_else(|| "Account is locked".into());
             Err(forbidden(reason).response())
         }
-        Ok(user) => {
+        Ok(Some(user)) => {
             // Per-user session revocation: the cookie must carry the user's
             // current epoch. A missing stamp (pre-epoch sessions) or a
             // mismatch after `bump_session_epoch` ends the session.
@@ -293,7 +295,8 @@ async fn enforce_authentication(state: &AppState, req: &mut Request) -> Result<(
             Ok(())
         }
         // The session references a user that no longer exists.
-        Err(_) => Err(unauthorized("Not logged in").response()),
+        Ok(None) => Err(unauthorized("Not logged in").response()),
+        Err(e) => Err(crate::util::errors::db_error(e).response()),
     }
 }
 

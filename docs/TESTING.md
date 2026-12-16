@@ -92,7 +92,7 @@ use {{crate_name}}::tests::builders::UserBuilder;
 let user = app
     .user_builder("testuser")
     .name("Test User")
-    .build(&mut app.db().db_clone())
+    .build(app.db().pool())
     .await;
 ```
 
@@ -260,10 +260,11 @@ TEST_DATABASE_URL=postgres://postgres:password@localhost:5432/myapp_test cargo t
 
 ### Isolation
 
-Each test gets a per-test `t_<uuid>` schema on the shared database. The
-connection's `search_path` is pointed at it in `TestDatabase::new()`, and it
-is dropped when the test finishes — so the suite is fully parallel-safe on a
-single database with no external setup beyond the URL.
+Each test gets a per-test `t<uuid>` schema on the shared database.
+`connect_and_migrate()` points the connection's `search_path` at it, runs the
+same embedded migrations as production, and the schema is dropped when the
+test finishes — so the suite is fully parallel-safe on a single database
+with no external setup beyond the URL.
 
 ### Test Data
 
@@ -272,7 +273,7 @@ Use builders to create test data:
 ```rust
 let user = app
     .user_builder("testuser")
-    .build(&mut app.db().db_clone())
+    .build(app.db().pool())
     .await;
 ```
 

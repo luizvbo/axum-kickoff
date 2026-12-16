@@ -23,10 +23,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use toasty::db::Transaction;
-use toasty::sql;
-use toasty::stmt::Value;
-use toasty_core::stmt::ValueRecord;
+use jiff_sqlx::ToSqlx;
+use sqlx::Row;
 use tokio::time::sleep;
 use tracing::{error, info};
 use uuid::Uuid;
@@ -113,7 +111,7 @@ pub struct Runner {
 }
 
 struct ClaimedJob {
-    id: u64,
+    id: i64,
     job_type: String,
     data: String,
     retries: i32,
@@ -206,9 +204,7 @@ impl Runner {
     }
 
     /// Start the worker loop. Returns when a shutdown signal is received.
-    pub async fn run(mut self) -> anyhow::Result<()> {
-        info!(queue = %self.queue, worker_id = %self.worker_id, "Background worker started");
-
+    pub async fn run(self) -> anyhow::Result<()> {
         // Signal streams are registered once before the loop so a delivered
         // signal stays buffered even when no `select!` is polling it (fresh
         // per-iteration streams would miss signals delivered between selects).
@@ -227,7 +223,18 @@ impl Runner {
             }
         };
         #[cfg(not(unix))]
-        let shutdown = tokio::signal::ctrl_c();
+        let shutdown = async {
+            let _ = tokio::signal::ctrl_c().await;
+        };
+
+        self.run_with_shutdown(shutdown).await
+    }
+
+    async fn run_with_shutdown<F>(mut self, shutdown: F) -> anyhow::Result<()>
+    where
+        F: Future,
+    {
+        info!(queue = %self.queue, worker_id = %self.worker_id, "Background worker started");
         tokio::pin!(shutdown);
 
         loop {
@@ -314,17 +321,15 @@ impl Runner {
     /// (pending or claimed). Best-effort: on a query error it reports false
     /// so the caller attempts the enqueue anyway.
     async fn cleanup_job_pending(&self) -> bool {
-        let mut db = self.app.database.db_clone();
-
-        match sql::query(
+        match sqlx::query(
             "SELECT 1 FROM background_jobs WHERE queue = $1 AND job_type = $2 AND failed_at IS NULL LIMIT 1",
         )
-            .bind(&self.queue)
-            .bind(CleanupJob::NAME)
-            .exec(&mut db)
-            .await
+        .bind(&self.queue)
+        .bind(CleanupJob::NAME)
+        .fetch_optional(self.app.database.pool())
+        .await
         {
-            Ok(rows) => !rows.is_empty(),
+            Ok(row) => row.is_some(),
             Err(e) => {
                 error!(error = ?e, "Failed to check for pending cleanup job");
                 false
@@ -337,7 +342,6 @@ impl Runner {
     /// Returns `Ok(true)` when a job was found and processed, and `Ok(false)`
     /// when the queue is empty.
     pub async fn run_once(&mut self) -> anyhow::Result<bool> {
-        let mut db = self.app.database.db_clone();
         let now = jiff::Timestamp::now();
         let lease_until = now
             .checked_add(
@@ -347,8 +351,11 @@ impl Runner {
             .unwrap_or(jiff::Timestamp::MAX);
 
         // Claim the next due job by writing this worker's lease.
-        let mut reserve_tx = db
-            .transaction()
+        let mut reserve_tx = self
+            .app
+            .database
+            .pool()
+            .begin()
             .await
             .context("Failed to start worker reservation transaction")?;
 
@@ -396,58 +403,65 @@ impl Runner {
 
         // Finalize in a new transaction: delete on success, reschedule or
         // mark dead on failure.
-        let mut finalize_tx = db
-            .transaction()
+        let mut finalize_tx = self
+            .app
+            .database
+            .pool()
+            .begin()
             .await
             .context("Failed to start finalization transaction")?;
 
+        let finalize_result = match &result {
+            Ok(()) => delete_job(&mut finalize_tx, job.id, &self.worker_id)
+                .await
+                .context("Failed to delete completed job"),
+            Err(_) if job.retries + 1 >= self.max_retries => {
+                mark_job_dead(&mut finalize_tx, job.id, &self.worker_id)
+                    .await
+                    .context("Failed to mark exhausted job as dead")
+            }
+            Err(_) => {
+                // Anchor the backoff to *now* — not to the `now` captured
+                // before the handler ran. A job that executes longer than
+                // its computed delay would otherwise get a `run_at` in the
+                // past and retry in a hot loop.
+                let next_run = compute_retry_time(jiff::Timestamp::now(), job.retries);
+                update_job(&mut finalize_tx, job.id, &self.worker_id, next_run)
+                    .await
+                    .context("Failed to reschedule failed job")
+            }
+        };
+
+        if let Err(e) = finalize_result {
+            let _ = finalize_tx.rollback().await;
+            return Err(e);
+        }
+
+        finalize_tx
+            .commit()
+            .await
+            .context("Failed to commit worker finalization transaction")?;
+
         match result {
             Ok(()) => {
-                delete_job(&mut finalize_tx, job.id, &self.worker_id)
-                    .await
-                    .context("Failed to delete completed job")?;
-                finalize_tx
-                    .commit()
-                    .await
-                    .context("Failed to commit worker finalization transaction")?;
                 info!(job_id = %job.id, job_type = %job.job_type, "Job completed");
             }
+            Err(e) if job.retries + 1 >= self.max_retries => {
+                error!(
+                    job_id = %job.id,
+                    job_type = %job.job_type,
+                    attempts = job.retries + 1,
+                    error = ?e,
+                    "Job exhausted retries; marked dead"
+                );
+            }
             Err(e) => {
-                if job.retries + 1 >= self.max_retries {
-                    mark_job_dead(&mut finalize_tx, job.id, &self.worker_id)
-                        .await
-                        .context("Failed to mark exhausted job as dead")?;
-                    finalize_tx
-                        .commit()
-                        .await
-                        .context("Failed to commit worker finalization transaction")?;
-                    error!(
-                        job_id = %job.id,
-                        job_type = %job.job_type,
-                        attempts = job.retries + 1,
-                        error = ?e,
-                        "Job exhausted retries; marked dead"
-                    );
-                } else {
-                    // Anchor the backoff to *now* — not to the `now` captured
-                    // before the handler ran. A job that executes longer than
-                    // its computed delay would otherwise get a `run_at` in the
-                    // past and retry in a hot loop.
-                    let next_run = compute_retry_time(jiff::Timestamp::now(), job.retries);
-                    update_job(&mut finalize_tx, job.id, &self.worker_id, next_run)
-                        .await
-                        .context("Failed to reschedule failed job")?;
-                    finalize_tx
-                        .commit()
-                        .await
-                        .context("Failed to commit worker finalization transaction")?;
-                    info!(
-                        job_id = %job.id,
-                        job_type = %job.job_type,
-                        error = ?e,
-                        "Job failed, rescheduled"
-                    );
-                }
+                info!(
+                    job_id = %job.id,
+                    job_type = %job.job_type,
+                    error = ?e,
+                    "Job failed, rescheduled"
+                );
             }
         }
 
@@ -480,97 +494,85 @@ impl<J: Job> JobHandler for JobHandlerImpl<J> {
 }
 
 async fn reserve_next(
-    tx: &mut Transaction<'_>,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     queue: &str,
     now: jiff::Timestamp,
     lease_until: jiff::Timestamp,
     worker_id: &str,
 ) -> anyhow::Result<Option<ClaimedJob>> {
-    let rows = sql::query(PG_RESERVE_SELECT_SQL)
+    let row = sqlx::query(PG_RESERVE_SELECT_SQL)
         .bind(queue)
-        .bind(Value::Timestamp(now))
-        .exec(tx)
+        .bind(now.to_sqlx())
+        .fetch_optional(&mut **tx)
         .await
         .context("Failed to select next job")?;
 
-    let record = match rows.into_iter().next() {
-        None => return Ok(None),
-        Some(Value::Record(record)) => record,
-        Some(other) => anyhow::bail!("Expected record row, got {other:?}"),
+    let Some(row) = row else {
+        return Ok(None);
     };
 
-    let job = parse_record(record)?;
+    let job = ClaimedJob {
+        id: row.try_get("id").context("Failed to decode job id")?,
+        job_type: row
+            .try_get("job_type")
+            .context("Failed to decode job type")?,
+        data: row.try_get("data").context("Failed to decode job data")?,
+        retries: row
+            .try_get("retries")
+            .context("Failed to decode job retries")?,
+    };
 
-    sql::statement(PG_RESERVE_UPDATE_SQL)
-        .bind(Value::Timestamp(lease_until))
+    sqlx::query(PG_RESERVE_UPDATE_SQL)
+        .bind(lease_until.to_sqlx())
         .bind(worker_id)
         .bind(job.id)
-        .exec(tx)
+        .execute(&mut **tx)
         .await
         .context("Failed to reserve next job")?;
 
     Ok(Some(job))
 }
 
-fn parse_record(record: ValueRecord) -> anyhow::Result<ClaimedJob> {
-    let mut fields = record.fields.into_iter();
-    let id = fields
-        .next()
-        .and_then(|v| v.to_u64())
-        .ok_or_else(|| anyhow::anyhow!("Expected id field"))?;
-    let job_type = fields
-        .next()
-        .and_then(|v| v.as_str().map(|s| s.to_string()))
-        .ok_or_else(|| anyhow::anyhow!("Expected job_type field"))?;
-    let data = fields
-        .next()
-        .and_then(|v| v.as_str().map(|s| s.to_string()))
-        .ok_or_else(|| anyhow::anyhow!("Expected data field"))?;
-    let retries = fields
-        .next()
-        .and_then(|v| v.to_i32())
-        .ok_or_else(|| anyhow::anyhow!("Expected retries field"))?;
-
-    Ok(ClaimedJob {
-        id,
-        job_type,
-        data,
-        retries,
-    })
-}
-
-async fn delete_job(tx: &mut Transaction<'_>, id: u64, worker_id: &str) -> anyhow::Result<()> {
-    sql::statement(PG_DELETE_SQL)
+async fn delete_job(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    id: i64,
+    worker_id: &str,
+) -> anyhow::Result<()> {
+    sqlx::query(PG_DELETE_SQL)
         .bind(id)
         .bind(worker_id)
-        .exec(tx)
+        .execute(&mut **tx)
         .await
         .context("Failed to delete completed job")?;
     Ok(())
 }
 
 async fn update_job(
-    tx: &mut Transaction<'_>,
-    id: u64,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    id: i64,
     worker_id: &str,
     next_run: jiff::Timestamp,
 ) -> anyhow::Result<()> {
-    sql::statement(PG_RETRY_SQL)
-        .bind(Value::Timestamp(next_run))
+    sqlx::query(PG_RETRY_SQL)
+        .bind(next_run.to_sqlx())
         .bind(id)
         .bind(worker_id)
-        .exec(tx)
+        .execute(&mut **tx)
         .await
         .context("Failed to reschedule failed job")?;
     Ok(())
 }
 
-async fn mark_job_dead(tx: &mut Transaction<'_>, id: u64, worker_id: &str) -> anyhow::Result<()> {
-    sql::statement(PG_DEAD_SQL)
-        .bind(Value::Timestamp(jiff::Timestamp::now()))
+async fn mark_job_dead(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    id: i64,
+    worker_id: &str,
+) -> anyhow::Result<()> {
+    sqlx::query(PG_DEAD_SQL)
+        .bind(jiff::Timestamp::now().to_sqlx())
         .bind(id)
         .bind(worker_id)
-        .exec(tx)
+        .execute(&mut **tx)
         .await
         .context("Failed to mark exhausted job as dead")?;
     Ok(())
@@ -592,7 +594,10 @@ fn compute_retry_time(now: jiff::Timestamp, retries: i32) -> jiff::Timestamp {
 mod tests {
     use super::*;
 
-    use crate::models::{BackgroundJob, RateLimitBucket};
+    use crate::tests::builders::{
+        background_job_by_type, background_jobs_by_type, find_rate_limit_bucket,
+        insert_background_job, insert_rate_limit_bucket,
+    };
     use crate::tests::test_app::TestApp;
     use crate::worker::CleanupJob;
 
@@ -605,17 +610,10 @@ mod tests {
         let old = jiff::Timestamp::now()
             .checked_sub(jiff::SignedDuration::from_secs(86400 * 2))
             .unwrap();
-        let mut db = app.database.db_clone();
-        toasty::create!(RateLimitBucket {
-            bucket_key: "test:old".to_string(),
-            action: "api_request".to_string(),
-            bucket_id: "old".to_string(),
-            tokens: 0,
-            last_refill: old,
-        })
-        .exec(&mut db)
-        .await
-        .unwrap();
+        let db = app.database.pool();
+        insert_rate_limit_bucket(db, "test:old", "api_request", "old", 0, old)
+            .await
+            .unwrap();
 
         app.enqueue_job(CleanupJob::new(1)).await.unwrap();
 
@@ -623,24 +621,11 @@ mod tests {
         assert!(runner.run_once().await.unwrap());
 
         // The cleanup job should have deleted the old bucket.
-        let found = RateLimitBucket::filter(
-            RateLimitBucket::fields()
-                .bucket_key()
-                .eq("test:old".to_string()),
-        )
-        .first()
-        .exec(&mut db)
-        .await
-        .unwrap();
+        let found = find_rate_limit_bucket(db, "test:old").await.unwrap();
         assert!(found.is_none());
 
         // The job should also have been deleted from the queue.
-        let remaining =
-            BackgroundJob::filter(BackgroundJob::fields().job_type().eq("cleanup".to_string()))
-                .first()
-                .exec(&mut db)
-                .await
-                .unwrap();
+        let remaining = background_job_by_type(db, "cleanup").await.unwrap();
         assert!(remaining.is_none());
 
         // With the queue empty, run_once returns false.
@@ -654,33 +639,25 @@ mod tests {
 
         // The "unknown" job type has no registered handler, so it will fail and
         // be rescheduled.
-        let mut db = app.database.db_clone();
-        toasty::create!(BackgroundJob {
-            queue: "default".to_string(),
-            job_type: "unknown".to_string(),
-            data: "{}".to_string(),
-            retries: 0,
-            priority: 0,
-            run_at: jiff::Timestamp::now(),
-            created_at: jiff::Timestamp::now(),
-            locked_until: None,
-            locked_by: None,
-            failed_at: None,
-        })
-        .exec(&mut db)
+        let db = app.database.pool();
+        insert_background_job(
+            db,
+            "unknown",
+            "{}".to_string(),
+            jiff::Timestamp::now(),
+            None,
+            None,
+        )
         .await
         .unwrap();
 
         let mut runner = Runner::new(app.clone()).register_default_jobs();
         assert!(runner.run_once().await.unwrap());
 
-        let job =
-            BackgroundJob::filter(BackgroundJob::fields().job_type().eq("unknown".to_string()))
-                .first()
-                .exec(&mut db)
-                .await
-                .unwrap()
-                .expect("job should still exist after failure");
+        let job = background_job_by_type(db, "unknown")
+            .await
+            .unwrap()
+            .expect("job should still exist after failure");
         assert_eq!(job.retries, 1);
         assert!(job.run_at > jiff::Timestamp::now());
         // The lease must be released so another poll can retry the job.
@@ -717,20 +694,15 @@ mod tests {
             }
         }
 
-        let mut db = app.database.db_clone();
-        toasty::create!(BackgroundJob {
-            queue: "default".to_string(),
-            job_type: "signaling".to_string(),
-            data: "{}".to_string(),
-            retries: 0,
-            priority: 0,
-            run_at: jiff::Timestamp::now(),
-            created_at: jiff::Timestamp::now(),
-            locked_until: None,
-            locked_by: None,
-            failed_at: None,
-        })
-        .exec(&mut db)
+        let db = app.database.pool();
+        insert_background_job(
+            db,
+            "signaling",
+            "{}".to_string(),
+            jiff::Timestamp::now(),
+            None,
+            None,
+        )
         .await
         .unwrap();
 
@@ -740,16 +712,10 @@ mod tests {
 
         let claimed = async {
             STARTED.notified().await;
-            BackgroundJob::filter(
-                BackgroundJob::fields()
-                    .job_type()
-                    .eq("signaling".to_string()),
-            )
-            .first()
-            .exec(&mut db)
-            .await
-            .unwrap()
-            .inspect(|_| RELEASE.notify_one())
+            background_job_by_type(db, "signaling")
+                .await
+                .unwrap()
+                .inspect(|_| RELEASE.notify_one())
         };
 
         let (result, mid_run_job) = tokio::time::timeout(Duration::from_secs(10), async {
@@ -774,23 +740,18 @@ mod tests {
         // lease has expired, and `run_at` was left at the old claim sentinel
         // (Timestamp::MAX). An expired lease must make it claimable again
         // regardless of `run_at`.
-        let mut db = app.database.db_clone();
+        let db = app.database.pool();
         let lease_expired = jiff::Timestamp::now()
             .checked_sub(jiff::SignedDuration::from_secs(3600))
             .unwrap();
-        toasty::create!(BackgroundJob {
-            queue: "default".to_string(),
-            job_type: "cleanup".to_string(),
-            data: serde_json::to_string(&CleanupJob::new(1)).unwrap(),
-            retries: 0,
-            priority: 0,
-            run_at: jiff::Timestamp::MAX,
-            created_at: lease_expired,
-            locked_until: Some(lease_expired),
-            locked_by: Some("crashed-worker".to_string()),
-            failed_at: None,
-        })
-        .exec(&mut db)
+        insert_background_job(
+            db,
+            "cleanup",
+            serde_json::to_string(&CleanupJob::new(1)).unwrap(),
+            jiff::Timestamp::MAX,
+            Some(lease_expired),
+            Some("crashed-worker"),
+        )
         .await
         .unwrap();
 
@@ -798,37 +759,17 @@ mod tests {
         let old = jiff::Timestamp::now()
             .checked_sub(jiff::SignedDuration::from_secs(86400 * 2))
             .unwrap();
-        toasty::create!(RateLimitBucket {
-            bucket_key: "test:stranded".to_string(),
-            action: "api_request".to_string(),
-            bucket_id: "stranded".to_string(),
-            tokens: 0,
-            last_refill: old,
-        })
-        .exec(&mut db)
-        .await
-        .unwrap();
+        insert_rate_limit_bucket(db, "test:stranded", "api_request", "stranded", 0, old)
+            .await
+            .unwrap();
 
         let mut runner = Runner::new(app.clone()).register_default_jobs();
         assert!(runner.run_once().await.unwrap());
 
-        let found = RateLimitBucket::filter(
-            RateLimitBucket::fields()
-                .bucket_key()
-                .eq("test:stranded".to_string()),
-        )
-        .first()
-        .exec(&mut db)
-        .await
-        .unwrap();
+        let found = find_rate_limit_bucket(db, "test:stranded").await.unwrap();
         assert!(found.is_none(), "reclaimed cleanup job should have run");
 
-        let remaining =
-            BackgroundJob::filter(BackgroundJob::fields().job_type().eq("cleanup".to_string()))
-                .first()
-                .exec(&mut db)
-                .await
-                .unwrap();
+        let remaining = background_job_by_type(db, "cleanup").await.unwrap();
         assert!(remaining.is_none());
     }
 
@@ -838,36 +779,28 @@ mod tests {
         let app = test_app.state.0.clone();
 
         // A due job still inside another worker's lease must not be claimed.
-        let mut db = app.database.db_clone();
+        let db = app.database.pool();
         let lease_until = jiff::Timestamp::now()
             .checked_add(jiff::SignedDuration::from_secs(600))
             .unwrap();
-        toasty::create!(BackgroundJob {
-            queue: "default".to_string(),
-            job_type: "cleanup".to_string(),
-            data: serde_json::to_string(&CleanupJob::new(1)).unwrap(),
-            retries: 0,
-            priority: 0,
-            run_at: jiff::Timestamp::now(),
-            created_at: jiff::Timestamp::now(),
-            locked_until: Some(lease_until),
-            locked_by: Some("other-worker".to_string()),
-            failed_at: None,
-        })
-        .exec(&mut db)
+        insert_background_job(
+            db,
+            "cleanup",
+            serde_json::to_string(&CleanupJob::new(1)).unwrap(),
+            jiff::Timestamp::now(),
+            Some(lease_until),
+            Some("other-worker"),
+        )
         .await
         .unwrap();
 
         let mut runner = Runner::new(app.clone()).register_default_jobs();
         assert!(!runner.run_once().await.unwrap());
 
-        let job =
-            BackgroundJob::filter(BackgroundJob::fields().job_type().eq("cleanup".to_string()))
-                .first()
-                .exec(&mut db)
-                .await
-                .unwrap()
-                .expect("leased job should not have been touched");
+        let job = background_job_by_type(db, "cleanup")
+            .await
+            .unwrap()
+            .expect("leased job should not have been touched");
         assert_eq!(job.locked_by.as_deref(), Some("other-worker"));
     }
 
@@ -877,20 +810,15 @@ mod tests {
         let app = test_app.state.0.clone();
 
         // "unknown" has no registered handler, so it always fails.
-        let mut db = app.database.db_clone();
-        toasty::create!(BackgroundJob {
-            queue: "default".to_string(),
-            job_type: "unknown".to_string(),
-            data: "{}".to_string(),
-            retries: 0,
-            priority: 0,
-            run_at: jiff::Timestamp::now(),
-            created_at: jiff::Timestamp::now(),
-            locked_until: None,
-            locked_by: None,
-            failed_at: None,
-        })
-        .exec(&mut db)
+        let db = app.database.pool();
+        insert_background_job(
+            db,
+            "unknown",
+            "{}".to_string(),
+            jiff::Timestamp::now(),
+            None,
+            None,
+        )
         .await
         .unwrap();
 
@@ -898,13 +826,10 @@ mod tests {
         let mut runner = Runner::new(app.clone()).max_retries(1);
         assert!(runner.run_once().await.unwrap());
 
-        let job =
-            BackgroundJob::filter(BackgroundJob::fields().job_type().eq("unknown".to_string()))
-                .first()
-                .exec(&mut db)
-                .await
-                .unwrap()
-                .expect("dead job is kept for inspection");
+        let job = background_job_by_type(db, "unknown")
+            .await
+            .unwrap()
+            .expect("dead job is kept for inspection");
         assert_eq!(job.retries, 1);
         assert!(job.failed_at.is_some());
         assert!(job.locked_until.is_none());
@@ -925,12 +850,8 @@ mod tests {
         runner.enqueue_scheduled_jobs().await;
         runner.enqueue_scheduled_jobs().await;
 
-        let mut db = app.database.db_clone();
-        let jobs =
-            BackgroundJob::filter(BackgroundJob::fields().job_type().eq("cleanup".to_string()))
-                .exec(&mut db)
-                .await
-                .unwrap();
+        let db = app.database.pool();
+        let jobs = background_jobs_by_type(db, "cleanup").await.unwrap();
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].queue, "maintenance");
         assert_eq!(jobs[0].retries, 0);
@@ -943,9 +864,9 @@ mod tests {
         let app = test_app.state.0.clone();
 
         // Force the enqueue to fail by removing the jobs table.
-        let mut db = app.database.db_clone();
-        sql::statement("DROP TABLE background_jobs")
-            .exec(&mut db)
+        let db = app.database.pool();
+        sqlx::query("DROP TABLE background_jobs")
+            .execute(db)
             .await
             .unwrap();
 
@@ -963,12 +884,10 @@ mod tests {
         runner.enqueue_scheduled_jobs().await;
         assert!(runner.last_cleanup_enqueue.is_some());
 
-        let mut healthy_db = healthy_app.db().db_clone();
-        let jobs =
-            BackgroundJob::filter(BackgroundJob::fields().job_type().eq("cleanup".to_string()))
-                .exec(&mut healthy_db)
-                .await
-                .unwrap();
+        let healthy_db = healthy_app.db().pool();
+        let jobs = background_jobs_by_type(healthy_db, "cleanup")
+            .await
+            .unwrap();
         assert_eq!(jobs.len(), 1);
     }
 
@@ -1008,16 +927,15 @@ mod tests {
         // so after being claimed once it is merely rescheduled and the row
         // stays visible for the assertion.
         let runner = Runner::new(app.clone()).poll_interval(Duration::from_millis(10));
-        let worker = tokio::spawn(runner.run());
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let worker = tokio::spawn(runner.run_with_shutdown(async move {
+            let _ = shutdown_rx.await;
+        }));
 
-        let mut db = app.database.db_clone();
+        let db = app.database.pool();
         let deadline = Instant::now() + Duration::from_secs(10);
         let found = loop {
-            let jobs =
-                BackgroundJob::filter(BackgroundJob::fields().job_type().eq("cleanup".to_string()))
-                    .exec(&mut db)
-                    .await
-                    .unwrap();
+            let jobs = background_jobs_by_type(db, "cleanup").await.unwrap();
             if let Some(job) = jobs.into_iter().next() {
                 break job;
             }
@@ -1028,7 +946,8 @@ mod tests {
             sleep(Duration::from_millis(25)).await;
         };
 
-        worker.abort();
+        let _ = shutdown_tx.send(());
+        worker.await.unwrap().unwrap();
         assert_eq!(found.queue, "default");
     }
 }

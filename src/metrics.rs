@@ -108,9 +108,9 @@ impl InstanceMetrics {
     /// design: a metrics scrape must never acquire a real connection (it
     /// would let unauthenticated traffic generate pool churn).
     pub fn update_db_pool_metrics(&self, database: &crate::db::Database) {
-        let status = database.db().pool().status();
-        self.db_pool_connections_total.set(status.size as i64);
-        self.db_pool_connections_idle.set(status.available as i64);
+        let pool = database.pool();
+        self.db_pool_connections_total.set(pool.size() as i64);
+        self.db_pool_connections_idle.set(pool.num_idle() as i64);
     }
 }
 

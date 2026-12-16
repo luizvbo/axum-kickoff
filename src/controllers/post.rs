@@ -6,6 +6,7 @@
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Json};
+use jiff_sqlx::ToSqlx;
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 
@@ -16,7 +17,7 @@ use crate::models::Post;
 use crate::util::auth::{AuthCheck, Authentication};
 use crate::util::errors::{bad_request, db_error, not_found, AppResult};
 use crate::util::pagination::resolve as resolve_pagination;
-use crate::util::ApiResponse;
+use crate::util::{path_id, ApiResponse};
 
 /// Request body for creating a new post
 #[derive(Debug, Deserialize, ToSchema)]
@@ -35,7 +36,7 @@ pub struct UpdatePostRequest {
 /// Response for a single post
 #[derive(Debug, Serialize, ToSchema)]
 pub struct PostResponse {
-    pub id: u64,
+    pub id: i64,
     pub title: String,
     pub content: String,
     pub published: bool,
@@ -81,20 +82,16 @@ pub async fn list_posts(
 ) -> AppResult<Json<ListPostsResponse>> {
     let (page, per_page, offset) = resolve_pagination(params.page, params.per_page);
 
-    let mut db = state.0.database.db_clone();
-
     // Public read: only published posts are listed. The total order
     // (created_at, then id as tie-breaker) keeps page boundaries stable.
-    let posts = Post::filter(Post::fields().published().eq(true))
-        .order_by((
-            Post::fields().created_at().desc(),
-            Post::fields().id().desc(),
-        ))
-        .limit(per_page)
-        .offset(offset)
-        .exec(&mut db)
-        .await
-        .map_err(db_error)?;
+    let posts = sqlx::query_as::<_, Post>(
+        "SELECT * FROM posts WHERE published = true ORDER BY created_at DESC, id DESC LIMIT $1 OFFSET $2",
+    )
+    .bind(per_page as i64)
+    .bind(offset as i64)
+    .fetch_all(state.0.database.pool())
+    .await
+    .map_err(db_error)?;
 
     let data: Vec<PostResponse> = posts
         .into_iter()
@@ -132,14 +129,12 @@ pub async fn show_post(
     Path(id): Path<u64>,
     State(state): State<AppState>,
 ) -> AppResult<Json<ApiResponse<PostResponse>>> {
-    let mut db = state.0.database.db_clone();
-
+    let id = path_id(id)?;
     // Public read: unpublished drafts are not visible here. Owners can still
     // operate on drafts through the authenticated mutation endpoints.
-    let post = Post::filter(Post::fields().id().eq(id))
-        .filter(Post::fields().published().eq(true))
-        .first()
-        .exec(&mut db)
+    let post = sqlx::query_as::<_, Post>("SELECT * FROM posts WHERE id = $1 AND published = true")
+        .bind(id)
+        .fetch_optional(state.0.database.pool())
         .await
         .map_err(db_error)?
         .ok_or_else(not_found)?;
@@ -190,19 +185,18 @@ pub async fn create_post(
         return Err(bad_request("Content cannot be empty"));
     }
 
-    let mut db = state.0.database.db_clone();
-
     let post = Post::new(user_id, req.title, req.content);
 
-    let post = toasty::create!(Post {
-        user_id: post.user_id,
-        title: post.title,
-        content: post.content,
-        published: post.published,
-        created_at: post.created_at,
-        updated_at: post.updated_at,
-    })
-    .exec(&mut db)
+    let post = sqlx::query_as::<_, Post>(
+        "INSERT INTO posts (user_id, title, content, published, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6) RETURNING *",
+    )
+    .bind(post.user_id)
+    .bind(post.title)
+    .bind(post.content)
+    .bind(post.published)
+    .bind(post.created_at.to_sqlx())
+    .bind(post.updated_at.to_sqlx())
+    .fetch_one(state.0.database.pool())
     .await
     .map_err(db_error)?;
 
@@ -245,6 +239,7 @@ pub async fn update_post(
     State(state): State<AppState>,
     Json(req): Json<UpdatePostRequest>,
 ) -> AppResult<Json<ApiResponse<PostResponse>>> {
+    let id = path_id(id)?;
     AuthCheck::new()
         .with_action_scope(ActionScope::Update)
         .for_crate("posts")
@@ -258,36 +253,26 @@ pub async fn update_post(
         return Err(bad_request("Content cannot be empty"));
     }
 
-    let mut db = state.0.database.db_clone();
-
-    let mut post = Post::filter(Post::fields().id().eq(id))
-        .filter(Post::fields().user_id().eq(user_id))
-        .first()
-        .exec(&mut db)
-        .await
-        .map_err(db_error)?
-        .ok_or_else(not_found)?;
-
-    let new_title = req.title.clone();
-    let new_content = req.content.clone();
-    let new_updated_at = jiff::Timestamp::now();
-
-    toasty::update!(post {
-        title: new_title.clone(),
-        content: new_content.clone(),
-        updated_at: new_updated_at,
-    })
-    .exec(&mut db)
+    let post = sqlx::query_as::<_, Post>(
+        "UPDATE posts SET title = $1, content = $2, updated_at = $3 WHERE id = $4 AND user_id = $5 RETURNING *",
+    )
+    .bind(req.title)
+    .bind(req.content)
+    .bind(jiff::Timestamp::now().to_sqlx())
+    .bind(id)
+    .bind(user_id)
+    .fetch_optional(state.0.database.pool())
     .await
-    .map_err(db_error)?;
+    .map_err(db_error)?
+    .ok_or_else(not_found)?;
 
     let response = PostResponse {
         id: post.id,
-        title: new_title,
-        content: new_content,
+        title: post.title,
+        content: post.content,
         published: post.published,
         created_at: post.created_at.to_string(),
-        updated_at: new_updated_at.to_string(),
+        updated_at: post.updated_at.to_string(),
     };
 
     Ok(Json(ApiResponse::new(response)))
@@ -317,21 +302,21 @@ pub async fn delete_post(
     CurrentUserId(user_id): CurrentUserId,
     State(state): State<AppState>,
 ) -> AppResult<StatusCode> {
+    let id = path_id(id)?;
     AuthCheck::new()
         .with_action_scope(ActionScope::Delete)
         .for_crate("posts")
         .check(&auth)?;
-    let mut db = state.0.database.db_clone();
-
-    let post = Post::filter(Post::fields().id().eq(id))
-        .filter(Post::fields().user_id().eq(user_id))
-        .first()
-        .exec(&mut db)
+    let result = sqlx::query("DELETE FROM posts WHERE id = $1 AND user_id = $2")
+        .bind(id)
+        .bind(user_id)
+        .execute(state.0.database.pool())
         .await
-        .map_err(db_error)?
-        .ok_or_else(not_found)?;
+        .map_err(db_error)?;
 
-    post.delete().exec(&mut db).await.map_err(db_error)?;
+    if result.rows_affected() == 0 {
+        return Err(not_found());
+    }
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -360,38 +345,29 @@ pub async fn publish_post(
     CurrentUserId(user_id): CurrentUserId,
     State(state): State<AppState>,
 ) -> AppResult<Json<ApiResponse<PostResponse>>> {
+    let id = path_id(id)?;
     AuthCheck::new()
         .with_action_scope(ActionScope::Update)
         .for_crate("posts")
         .check(&auth)?;
-    let mut db = state.0.database.db_clone();
-
-    let mut post = Post::filter(Post::fields().id().eq(id))
-        .filter(Post::fields().user_id().eq(user_id))
-        .first()
-        .exec(&mut db)
-        .await
-        .map_err(db_error)?
-        .ok_or_else(not_found)?;
-
-    let new_published = true;
-    let new_updated_at = jiff::Timestamp::now();
-
-    toasty::update!(post {
-        published: new_published,
-        updated_at: new_updated_at,
-    })
-    .exec(&mut db)
+    let post = sqlx::query_as::<_, Post>(
+        "UPDATE posts SET published = true, updated_at = $1 WHERE id = $2 AND user_id = $3 RETURNING *",
+    )
+    .bind(jiff::Timestamp::now().to_sqlx())
+    .bind(id)
+    .bind(user_id)
+    .fetch_optional(state.0.database.pool())
     .await
-    .map_err(db_error)?;
+    .map_err(db_error)?
+    .ok_or_else(not_found)?;
 
     let response = PostResponse {
         id: post.id,
         title: post.title,
         content: post.content,
-        published: new_published,
+        published: post.published,
         created_at: post.created_at.to_string(),
-        updated_at: new_updated_at.to_string(),
+        updated_at: post.updated_at.to_string(),
     };
 
     Ok(Json(ApiResponse::new(response)))
@@ -421,38 +397,29 @@ pub async fn unpublish_post(
     CurrentUserId(user_id): CurrentUserId,
     State(state): State<AppState>,
 ) -> AppResult<Json<ApiResponse<PostResponse>>> {
+    let id = path_id(id)?;
     AuthCheck::new()
         .with_action_scope(ActionScope::Update)
         .for_crate("posts")
         .check(&auth)?;
-    let mut db = state.0.database.db_clone();
-
-    let mut post = Post::filter(Post::fields().id().eq(id))
-        .filter(Post::fields().user_id().eq(user_id))
-        .first()
-        .exec(&mut db)
-        .await
-        .map_err(db_error)?
-        .ok_or_else(not_found)?;
-
-    let new_published = false;
-    let new_updated_at = jiff::Timestamp::now();
-
-    toasty::update!(post {
-        published: new_published,
-        updated_at: new_updated_at,
-    })
-    .exec(&mut db)
+    let post = sqlx::query_as::<_, Post>(
+        "UPDATE posts SET published = false, updated_at = $1 WHERE id = $2 AND user_id = $3 RETURNING *",
+    )
+    .bind(jiff::Timestamp::now().to_sqlx())
+    .bind(id)
+    .bind(user_id)
+    .fetch_optional(state.0.database.pool())
     .await
-    .map_err(db_error)?;
+    .map_err(db_error)?
+    .ok_or_else(not_found)?;
 
     let response = PostResponse {
         id: post.id,
         title: post.title,
         content: post.content,
-        published: new_published,
+        published: post.published,
         created_at: post.created_at.to_string(),
-        updated_at: new_updated_at.to_string(),
+        updated_at: post.updated_at.to_string(),
     };
 
     Ok(Json(ApiResponse::new(response)))

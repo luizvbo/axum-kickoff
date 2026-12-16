@@ -1,600 +1,262 @@
 # Database Guide
 
-This guide covers database operations in {{project-name}} using the Toasty ORM. Toasty is a modern Rust ORM that provides type-safe query builders, automatic migrations, and compile-time guarantees.
+{{project-name}} uses [SQLx](https://github.com/launchbadge/sqlx) with PostgreSQL. SQLx is not an ORM: models are plain Rust structs, schema changes are handwritten SQL migrations, and queries are explicit SQL with bind parameters.
 
-## Table of Contents
+This template intentionally uses runtime-checked queries (`sqlx::query`, `sqlx::query_as`, and manual `FromRow` implementations) instead of SQLx's compile-time macros. That keeps `cargo check`, clippy, documentation builds, and template rendering independent of a live database or a `.sqlx` offline cache. The integration test suite runs every query against PostgreSQL.
 
-- [Overview](#overview)
-- [Why Toasty?](#why-toasty)
-- [Defining Models](#defining-models)
-- [Database Configuration](#database-configuration)
-- [Migrations](#migrations)
-- [Querying Data](#querying-data)
-- [Relationships](#relationships)
-- [Raw SQL](#raw-sql)
-- [Database Backend](#database-backend)
-- [Testing](#testing)
-- [Known Limitations](#known-limitations)
-- [Troubleshooting](#troubleshooting)
+## Layout
 
-## Overview
+- `src/db.rs` — creates the `PgPool` and applies embedded migrations
+- `src/models/` — row structs and ORM-independent domain logic
+- `migrations/` — handwritten SQL migrations named `<version>_<description>.sql`
+- `build.rs` — rebuilds the binary when migration files change
+- `src/tests/test_db.rs` — per-test PostgreSQL schemas running the real migrations
 
-{{project-name}} uses Toasty ORM for database operations with the following characteristics:
+## Models
 
-- **Backend**: PostgreSQL for development, testing, and production
-- **Schema definition**: Rust structs with `#[derive(toasty::Model)]`
-- **Migrations**: Automatic generation from model changes
-- **Type safety**: Compile-time checked queries
-- **Connection pooling**: Built-in pooling with sensible defaults
-
-## Why Toasty?
-
-Toasty was chosen over more established ORMs like Diesel for several reasons:
-
-- **Ergonomic API**: More intuitive than Diesel's macro-heavy approach
-- **Automatic migrations**: No manual SQL migration files required
-- **Async-first**: Built for Tokio and async workloads
-- **Type-safe queries**: Compile-time guarantees for query correctness
-- **Zero-cost abstractions**: Minimal runtime overhead
-
-**Trade-off**: Toasty is newer and has a smaller community than Diesel. This documentation aims to compensate by being comprehensive.
-
-## Defining Models
-
-Models are defined as Rust structs in `src/models/`. Each model represents a database table.
-
-### Basic Model Example
+Models are plain structs matching table rows:
 
 ```rust
-use toasty::Model;
-
-#[derive(Debug, Model)]
-pub struct User {
-    /// Primary key - auto-generated
-    #[key]
-    #[auto]
-    pub id: u64,
-
-    /// OAuth provider slug that owns this identity
-    pub provider: String,
-
-    /// Unique user ID assigned by the OAuth provider
-    pub provider_user_id: String,
-
-    /// Username/handle from the provider profile
-    pub login: String,
-
-    /// User's display name (from the provider profile)
-    pub name: Option<String>,
-
-    /// Timestamp when the user was created
+pub struct Post {
+    pub id: i64,
+    pub user_id: i64,
+    pub title: String,
+    pub content: String,
+    pub published: bool,
     pub created_at: jiff::Timestamp,
+    pub updated_at: jiff::Timestamp,
 }
 ```
 
-### Model Attributes
+PostgreSQL `BIGINT` is signed, so database IDs and foreign keys are `i64`, not `u64`.
 
-- `#[key]` - Marks the primary key field
-- `#[auto]` - Auto-generates the field value (typically for IDs)
-- `#[unique]` - Adds a unique constraint to the field
-- `#[default(value)]` - Sets a default value for the field
+The struct can keep constructors and domain methods (`Post::publish`, `User::is_locked`, scope parsing, and so on). Persistence queries live at the call sites or in small focused functions.
 
-### Field Types
+### Timestamps
 
-Toasty supports common Rust types:
+The application uses `jiff::Timestamp`; SQLx support comes from `jiff-sqlx`.
 
-- **Integers**: `u8`, `u16`, `u32`, `u64`, `i8`, `i16`, `i32`, `i64`
-- **Strings**: `String`
-- **Optionals**: `Option<T>` for nullable fields
-- **Booleans**: `bool`
-- **Timestamps**: `jiff::Timestamp` (recommended) or `chrono::DateTime`
-- **Floats**: `f32`, `f64`
-
-### Adding a New Model
-
-1. Create a new file in `src/models/` (e.g., `src/models/product.rs`)
-2. Define your model struct with `#[derive(toasty::Model)]`
-3. Add the module to `src/models/mod.rs`:
+When binding a timestamp parameter, convert it explicitly:
 
 ```rust
-pub mod product;
-pub use product::Product;
+use jiff_sqlx::ToSqlx;
+
+.bind(jiff::Timestamp::now().to_sqlx())
+.bind(post.expired_at.map(|ts| ts.to_sqlx()))
 ```
 
-4. Generate a migration:
+When decoding rows in a manual `FromRow` implementation, decode `jiff_sqlx::Timestamp` and convert back with `.to_jiff()`. The models in `src/models/` already contain these implementations.
 
-```bash
-just migration-generate
+## Querying
+
+Use `sqlx::query_as::<_, Model>` when a query returns a model row, `sqlx::query_scalar` for one value, and `sqlx::query` for statements whose result rows are not needed.
+
+### Insert
+
+```rust
+let post = sqlx::query_as::<_, Post>(
+    "INSERT INTO posts (user_id, title, content, published, created_at, updated_at) \
+     VALUES ($1, $2, $3, $4, $5, $6) RETURNING *",
+)
+.bind(user_id)
+.bind(title)
+.bind(content)
+.bind(false)
+.bind(now.to_sqlx())
+.bind(now.to_sqlx())
+.fetch_one(state.0.database.pool())
+.await
+.map_err(db_error)?;
 ```
 
-5. Apply the migration:
+### Select one or none
 
-```bash
-just migration-apply
+Prefer `fetch_optional` for user-visible lookups:
+
+```rust
+let post = sqlx::query_as::<_, Post>(
+    "SELECT * FROM posts WHERE id = $1 AND published = true",
+)
+.bind(id)
+.fetch_optional(state.0.database.pool())
+.await
+.map_err(db_error)?
+.ok_or_else(not_found)?;
 ```
 
-See [ADD_NEW_MODEL.md](ADD_NEW_MODEL.md) for a detailed walkthrough.
+### Update atomically
 
-## Database Configuration
+Ownership checks belong in the `WHERE` clause. `RETURNING *` avoids a separate read:
 
-### Connection String
-
-The database connection is configured via the `DATABASE_URL` environment variable:
-
-```bash
-DATABASE_URL=postgresql://user:password@localhost:5432/{{crate_name}}
+```rust
+let post = sqlx::query_as::<_, Post>(
+    "UPDATE posts SET title = $1, content = $2, updated_at = $3 \
+     WHERE id = $4 AND user_id = $5 RETURNING *",
+)
+.bind(title)
+.bind(content)
+.bind(jiff::Timestamp::now().to_sqlx())
+.bind(id)
+.bind(user_id)
+.fetch_optional(state.0.database.pool())
+.await
+.map_err(db_error)?
+.ok_or_else(not_found)?;
 ```
 
-The default development URL is `postgresql://postgres:postgres@localhost:5432/{{crate_name}}`. The database must already exist; create it with `createdb {{crate_name}}` or your PostgreSQL administration tool.
+### Delete
 
-### Connection Pooling
+For deletion, check `rows_affected`:
 
-The database connection pool is configured in `src/db.rs` with sensible defaults:
+```rust
+let result = sqlx::query("DELETE FROM posts WHERE id = $1 AND user_id = $2")
+    .bind(id)
+    .bind(user_id)
+    .execute(state.0.database.pool())
+    .await
+    .map_err(db_error)?;
 
-- **max_pool_size**: `num_cpus * 2`
-- **pool_wait_timeout**: 5 seconds
-- **pool_create_timeout**: 10 seconds
-- **pool_health_check_interval**: 60 seconds
-- **pool_pre_ping**: true (checks connection health before use)
+if result.rows_affected() == 0 {
+    return Err(not_found());
+}
+```
 
-You can customize pool settings by modifying `Database::from_config()` in `src/db.rs`.
+### Transactions
+
+`PgPool::begin()` returns a transaction. Pass `&mut *tx` as the executor:
+
+```rust
+let mut tx = state.0.database.pool().begin().await.map_err(db_error)?;
+
+sqlx::query("SELECT id FROM users WHERE id = $1 FOR UPDATE")
+    .bind(user_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(db_error)?;
+
+let count = sqlx::query_scalar::<_, i64>(
+    "SELECT COUNT(*) FROM api_tokens WHERE user_id = $1",
+)
+.bind(user_id)
+.fetch_one(&mut *tx)
+.await
+.map_err(db_error)?;
+
+tx.commit().await.map_err(db_error)?;
+```
+
+Dropping a transaction rolls it back.
+
+## SQL safety and SQLx 0.9
+
+Never interpolate request values into SQL. Use `$1`, `$2`, ... bind parameters.
+
+SQLx 0.9 only accepts static SQL strings unless dynamic SQL is wrapped in `sqlx::AssertSqlSafe`. Treat that wrapper as a security assertion, not a convenience: it is appropriate only for SQL whose dynamic portion is fully controlled (for example, the UUID-generated test schema name). User-controlled values must always be bind parameters.
+
+## Error mapping
+
+Pass SQLx errors through `db_error` in `src/util/errors.rs`:
+
+- row-not-found → 404
+- pool/connection failures → 503
+- other database errors → logged as 500
+
+Do not return raw SQLx error messages to API clients; they can expose schema details.
 
 ## Migrations
 
-Toasty automatically generates migrations based on model changes. No manual SQL migration files are required.
+Migrations are handwritten SQL files directly under `migrations/`:
 
-### Migration Workflow
+```text
+migrations/1_initial.sql
+migrations/2_session_epoch.sql
+migrations/3_token_user_index.sql
+```
 
-1. **Make model changes** - Add or modify models in `src/models/`
-2. **Generate migration** - Run `just migration-generate`
-3. **Review migration** - Check the generated SQL in `migrations/`
-4. **Apply migration** - Run `just migration-apply`
+The version prefix is an integer. Do not edit a migration after it has been applied anywhere shared; SQLx stores a checksum in `_sqlx_migrations` and will reject changed files.
 
-### Migration Commands
+### Create a migration
+
+Install `sqlx-cli` once (PostgreSQL + rustls is enough):
 
 ```bash
-# Generate a new migration based on model changes
-just migration-generate
-
-# Apply pending migrations to the database
-just migration-apply
-
-# Create a schema snapshot for future migration generation
-just migration-snapshot
-
-# Drop the last migration file
-just migration-drop
-
-# Reset the database - WARNING: This will delete all data
-just migration-reset
-
-# Inspect the current database schema as SQL
-just migration-inspect
+cargo install sqlx-cli --no-default-features --features postgres,rustls
 ```
 
-Two ways to apply migrations, both via the app binary:
-
-- `cargo run --bin {{project-name}} -- migrate` (no arguments) applies the
-  migrations **embedded in the binary** — use this in deployment, where
-  `migrations/` may not be on disk.
-- `migrate migration <subcommand>` (what the `just migration-*` recipes call)
-  is the dev-time Toasty CLI — generate/apply/reset operate on the on-disk
-  `migrations/` directory.
-
-### Migration Files
-
-Generated migrations are stored in the `migrations/` directory with sequential naming:
-
-```
-migrations/
-├── 0001_initial.sql
-├── 0002_add_user_index.sql
-└── 0003_add_api_tokens.sql
-```
-
-### Toasty Configuration
-
-Migration behavior is configured in `Toasty.toml`:
-
-```toml
-[migration]
-path = "migrations"
-prefix_style = "Sequential"
-checksums = false
-statement_breakpoints = true
-```
-
-- `path`: Directory for migration files
-- `prefix_style`: Naming convention for migrations
-- `checksums`: Enable migration checksums (currently disabled)
-- `statement_breakpoints`: Add breakpoints between SQL statements
-
-## Querying Data
-
-Toasty provides a fluent, type-safe query API.
-
-### Basic Queries
-
-These examples target Toasty `=0.11.0`, the exact version pinned by this template.
-
-```rust
-use crate::models::User;
-
-// Find one record by a field
-let user = User::filter(User::fields().id().eq(user_id))
-    .first()
-    .exec(&mut db)
-    .await?;
-
-// Find all matching records
-let users = User::filter(User::fields().is_active().eq(true))
-    .exec(&mut db)
-    .await?;
-
-// Count matching records
-let active_count = User::filter(User::fields().is_active().eq(true))
-    .count()
-    .exec(&mut db)
-    .await?;
-```
-
-### Filtering
-
-```rust
-use crate::models::Post;
-
-// Multiple chained conditions
-let posts = Post::filter(Post::fields().user_id().eq(user_id))
-    .filter(Post::fields().published().eq(true))
-    .exec(&mut db)
-    .await?;
-
-// Combined conditions
-let posts = Post::filter(
-    Post::fields()
-        .published()
-        .eq(true)
-        .and(Post::fields().user_id().eq(user_id)),
-)
-.exec(&mut db)
-.await?;
-```
-
-### Sorting
-
-```rust
-// One field
-let posts = Post::filter(Post::fields().published().eq(true))
-    .order_by(Post::fields().created_at().desc())
-    .exec(&mut db)
-    .await?;
-
-// Deterministic ordering with a tie-breaker
-let posts = Post::filter(Post::fields().published().eq(true))
-    .order_by((
-        Post::fields().created_at().desc(),
-        Post::fields().id().desc(),
-    ))
-    .exec(&mut db)
-    .await?;
-```
-
-### Limiting and Pagination
-
-```rust
-let posts = Post::filter(Post::fields().published().eq(true))
-    .order_by((
-        Post::fields().created_at().desc(),
-        Post::fields().id().desc(),
-    ))
-    .limit(per_page)
-    .offset(offset)
-    .exec(&mut db)
-    .await?;
-```
-
-### Creating Records
-
-Use the model constructor for validation/default values, then `toasty::create!`:
-
-```rust
-let post = Post::new(user_id, title, content);
-
-let post = toasty::create!(Post {
-    user_id: post.user_id,
-    title: post.title,
-    content: post.content,
-    published: post.published,
-    created_at: post.created_at,
-    updated_at: post.updated_at,
-})
-.exec(&mut db)
-.await?;
-```
-
-### Updating Records
-
-Fetch with ownership constraints, then use `toasty::update!`:
-
-```rust
-let mut post = Post::filter(Post::fields().id().eq(post_id))
-    .filter(Post::fields().user_id().eq(user_id))
-    .first()
-    .exec(&mut db)
-    .await?
-    .ok_or_else(not_found)?;
-
-let updated_at = jiff::Timestamp::now();
-toasty::update!(post {
-    title: new_title.clone(),
-    content: new_content.clone(),
-    updated_at,
-})
-.exec(&mut db)
-.await?;
-```
-
-Timestamps in this project use `jiff::Timestamp`.
-
-### Deleting Records
-
-```rust
-let post = Post::filter(Post::fields().id().eq(post_id))
-    .filter(Post::fields().user_id().eq(user_id))
-    .first()
-    .exec(&mut db)
-    .await?
-    .ok_or_else(not_found)?;
-
-post.delete().exec(&mut db).await?;
-```
-
-## Relationships
-
-Toasty supports relationships between models.
-
-### Defining Relationships
-
-```rust
-#[derive(Debug, Model)]
-pub struct Post {
-    #[key]
-    #[auto]
-    pub id: u64,
-
-    pub title: String,
-    pub content: String,
-
-    // Foreign key to User
-    pub user_id: u64,
-}
-
-#[derive(Debug, Model)]
-pub struct User {
-    #[key]
-    #[auto]
-    pub id: u64,
-
-    pub login: String,
-}
-```
-
-### Querying Relationships
-
-```rust
-// Get all posts by a user
-let posts = Post::filter(Post::fields().user_id().eq(user_id))
-    .exec(&db)
-    .await?;
-
-// Join with user (if relationship is defined)
-// Note: Toasty's relationship API is evolving; check latest docs
-```
-
-## Raw SQL
-
-When Toasty's query builder isn't sufficient, you can execute raw SQL.
-
-### Executing Raw SQL
-
-```rust
-use toasty::sql;
-
-// Execute a raw SQL statement
-sql::query("UPDATE users SET is_active = false WHERE id = $1")
-    .bind(user_id)
-    .exec(&db)
-    .await?;
-
-// Execute a raw query and parse results
-let rows = sql::query("SELECT * FROM users WHERE provider = $1 AND provider_user_id = $2")
-    .bind(provider)
-    .bind(provider_user_id)
-    .exec(&db)
-    .await?;
-```
-
-**Note**: Raw SQL should be used sparingly, as it bypasses Toasty's type safety and migration system.
-
-## Database Backend
-
-PostgreSQL is the only database backend:
-
-- **Pros**: High concurrency, strong consistency, advanced indexing and constraints
-- **Cost**: Requires a running PostgreSQL server in development, tests, CI, and production
-
-### Local PostgreSQL Setup
-
-1. Install PostgreSQL:
+Then create and edit a migration:
 
 ```bash
-# Ubuntu/Debian
-sudo apt-get install postgresql postgresql-contrib
-
-# macOS
-brew install postgresql
-brew services start postgresql
+sqlx migrate add add_comments_table
+# edit migrations/<version>_add_comments_table.sql
+sqlx migrate run
 ```
 
-2. Create a database:
+The initial migrations are one-way `.sql` files. If you want reversible migrations for new changes, use `sqlx migrate add -r <name>` to create reversible `.up.sql`/`.down.sql` files.
+
+### Applying migrations in development and production
+
+During development, either command works:
 
 ```bash
-createdb {{crate_name}}
+sqlx migrate run
+cargo run --bin {{project-name}} -- migrate
 ```
 
-3. Update `.env` if the default local credentials do not apply:
+The binary command uses `sqlx::migrate!()`, which embeds migrations at compile time. That means a release binary or container image can run:
 
 ```bash
-DATABASE_URL=postgresql://username:password@localhost:5432/{{crate_name}}
+./{{project-name}} migrate
 ```
 
-4. Run migrations:
+without shipping the `migrations/` directory. `build.rs` ensures adding or changing a migration rebuilds the embedded migration list.
+
+### Existing databases created by older versions of this template
+
+Older template versions used Toasty's migration metadata. SQLx tracks state in its own `_sqlx_migrations` table, so a database already migrated by Toasty is not recognized as up to date and the initial `CREATE TABLE` migration will fail.
+
+For generated greenfield applications, use a fresh database. If you must preserve a production database whose schema already matches all three existing migrations, baseline it once with sqlx-cli:
 
 ```bash
-just migration-apply
+# Marks the existing migrations as applied without running their SQL again.
+# It does not verify that the schema matches; take a backup and check first.
+sqlx migrate override skip --target-version 3
 ```
 
-### PostgreSQL Operations
+After that, `sqlx migrate run` and the embedded `./{{project-name}} migrate` command will apply only newer migrations. Alternatively, restore the data into a freshly migrated database.
 
-```bash
-# Open a database shell
-psql postgresql://postgres:postgres@localhost:5432/{{crate_name}}
+## Test database isolation
 
-# Backup the database
-pg_dump postgresql://postgres:postgres@localhost:5432/{{crate_name}} > backup.sql
+Integration tests do not share mutable rows. `TestDatabase` creates a schema named `t<uuid>`, sets `search_path` to that schema, runs the same embedded migrations used in production, and drops the schema after the test.
+
+This means:
+
+- tests exercise the real migration files;
+- tests can run in parallel against one PostgreSQL database;
+- no test-specific schema copy has to be kept in sync.
+
+`TEST_DATABASE_URL` defaults to:
+
+```text
+postgresql://postgres:postgres@localhost:5432/postgres
 ```
 
-### PostgreSQL Connection Pooling
+## Adding a table
 
-The application already maintains an internal connection pool. For large or highly concurrent production deployments, you can also use PgBouncer in transaction pooling mode after verifying it against the application's statements and session settings.
+The short workflow is:
 
-## Testing
+1. Add a migration with `sqlx migrate add <name>`.
+2. Write the `CREATE TABLE` SQL, indexes, and constraints.
+3. Add a plain row struct in `src/models/`.
+4. Implement `FromRow` if it is returned as a model.
+5. Write queries with bind parameters at the call site.
+6. Add integration tests against PostgreSQL.
 
-Tests require PostgreSQL. By default they connect to `postgresql://postgres:postgres@localhost:5432/postgres`; set `TEST_DATABASE_URL` to use another PostgreSQL database.
+See [Add a New Model](ADD_NEW_MODEL.md) for a complete example.
 
-Each test creates its own `t_<uuid>` schema on that shared database and sets the connection `search_path` to it. This keeps parallel tests isolated while avoiding the cost of creating a database per test. Schemas are dropped when the test finishes.
+## Operational notes
 
-```bash
-# Use the default local PostgreSQL database
-cargo test
-
-# Override the test database
-TEST_DATABASE_URL=postgresql://postgres:password@localhost:5432/myapp_test cargo test
-```
-
-### Test Utilities
-
-The project provides test utilities in `src/tests/`:
-
-- `test_app.rs` - Test application builder
-- `test_db.rs` - Per-test PostgreSQL schema management
-- `builders.rs` - Model builders for test data
-- `request_helper.rs` - HTTP request helpers
-
-### Running Tests
-
-```bash
-# Run all tests
-cargo test
-
-# Run tests with output
-cargo test -- --nocapture
-
-# Run specific test
-cargo test test_user_creation
-```
-
-## Known Limitations
-
-Toasty is a relatively new ORM with some limitations compared to more mature ORMs:
-
-### Limited Relationship Support
-
-- Complex relationships (many-to-many, polymorphic) may require workarounds
-- Eager loading (N+1 problem prevention) is not as mature as other ORMs
-
-### Migration Limitations
-
-- Automatic migrations may not handle all schema changes
-- Complex refactoring (renaming tables, changing column types) may require manual intervention
-- Rollback support is limited
-
-### Query Builder Limitations
-
-- Some complex SQL queries may not be expressible in the query builder
-- Subqueries and window functions have limited support
-- Custom aggregations may require raw SQL
-
-### Documentation
-
-- Toasty's documentation is less comprehensive than Diesel's
-- Community knowledge and examples are limited
-
-### Performance
-
-- Performance characteristics are less well-documented
-- Query optimization may require manual tuning
-
-**Mitigation**: For complex queries or relationships, use raw SQL or consider switching to Diesel for those specific use cases.
-
-## Troubleshooting
-
-### Migration Fails
-
-**Problem**: Migration generation or application fails.
-
-**Solutions**:
-
-1. Check that your model definitions are valid Rust code
-2. Ensure all referenced types are in scope
-3. Verify that `Toasty.toml` is correctly configured
-4. Try running `just migration-reset` to start fresh (WARNING: deletes data)
-
-### Connection Pool Exhausted
-
-**Problem**: "Connection pool exhausted" error.
-
-**Solutions**:
-
-1. Increase `max_pool_size` in `src/db.rs`
-2. Check for connection leaks (ensure connections are released)
-3. Reduce concurrent database operations
-
-### Type Mismatch Errors
-
-**Problem**: Type mismatch between model and database.
-
-**Solutions**:
-
-1. Run `just migration-apply` to ensure schema is up-to-date
-2. Check that field types match between model and migration
-3. For timestamp issues, ensure consistent use of `jiff::Timestamp`
-
-### Query Compilation Errors
-
-**Problem**: Query builder fails to compile.
-
-**Solutions**:
-
-1. Ensure all field references use the correct model (e.g., `User::GhId`)
-2. Check that filter conditions are properly typed
-3. Review Toasty's query builder API documentation
-
-## Additional Resources
-
-- [Toasty GitHub Repository](https://github.com/stepchowfun/toasty)
-- [Toasty Documentation](https://github.com/stepchowfun/toasty#readme)
-- [PostgreSQL Documentation](https://www.postgresql.org/docs/)
-- [Jiff (Time Library)](https://github.com/Brendonovich/jiff)
-
-## Migration from Other ORMs
-
-If you're migrating from another ORM (e.g., Diesel):
-
-1. **Define models** - Recreate your models using Toasty's syntax
-2. **Generate migrations** - Let Toasty generate the initial schema
-3. **Migrate data** - Use raw SQL to migrate existing data
-4. **Update queries** - Rewrite queries using Toasty's query builder
-5. **Test thoroughly** - Ensure behavior matches the original implementation
-
-For specific migration help, see the [Toasty documentation](https://github.com/stepchowfun/toasty) or open an issue.
+- `DATABASE_URL` is required in production.
+- `DATABASE_SSLMODE=verify-full` is recommended for production PostgreSQL TLS.
+- `DATABASE_STATEMENT_TIMEOUT` defaults to `30s` through the connection URL.
+- `/health` executes `SELECT 1` and is a readiness probe, not a liveness probe.
+- The background worker relies on PostgreSQL row locking (`FOR UPDATE SKIP LOCKED`); keep those queries transactional and do not replace them with read-then-write application logic.

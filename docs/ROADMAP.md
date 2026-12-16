@@ -21,7 +21,7 @@ The roadmap follows these principles:
 ### Implemented ✅
 
 - **Core Infrastructure**: Axum server with Tokio runtime
-- **Database**: Toasty ORM with PostgreSQL
+- **Database**: SQLx with PostgreSQL
 - **Authentication**: OAuth sign-in (GitHub, Google, Facebook, selectable at generation), session management, API tokens
 - **Middleware Stack**: Security headers, CORS, rate limiting, logging
 - **Storage**: Local filesystem storage abstraction
@@ -93,13 +93,11 @@ The roadmap follows these principles:
 
 #### 4. Database Migration System
 
-**Status**: Toasty handles schema automatically
+**Status**: SQLx migrations are implemented and embedded in the release binary
 
 **What to Implement**:
-- Formalize Toasty's schema management
-- Create migration scripts for PostgreSQL
-- Add migration commands to justfile
-- Document migration process
+- Document operational rollback/revert practices where reversible migrations matter
+- Add examples for more complex PostgreSQL migrations
 
 **Justification**: Essential for production schema changes.
 

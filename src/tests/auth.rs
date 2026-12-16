@@ -246,10 +246,10 @@ async fn login_page_lists_configured_providers() {
 #[tokio::test]
 async fn logout_clears_session() {
     let app = TestApp::new().await;
-    let mut db = app.db().db_clone();
+    let db = app.db().pool();
     let user = app
         .user_builder("logout_user")
-        .build(&mut db)
+        .build(db)
         .await
         .expect("Failed to create user");
 

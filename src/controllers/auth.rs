@@ -8,6 +8,7 @@
 use askama::Template;
 use axum::extract::{Extension, Path, Query, State};
 use axum::response::{Json, Redirect};
+use jiff_sqlx::ToSqlx;
 use oauth2::{
     basic::BasicClient, AuthUrl, ClientId, ClientSecret, CsrfToken, PkceCodeChallenge,
     PkceCodeVerifier, RedirectUrl, Scope, TokenResponse, TokenUrl,
@@ -268,9 +269,7 @@ pub async fn oauth_callback(
         server_error("Error obtaining user info")
     })?;
 
-    let mut db = state.0.database.db_clone();
-
-    let user = find_or_create_user(&mut db, provider.spec.slug, &profile).await?;
+    let user = find_or_create_user(state.0.database.pool(), provider.spec.slug, &profile).await?;
 
     // Session fixation protection: clear pre-login session data
     // except redirect_to, then set fresh authenticated session
@@ -317,37 +316,46 @@ pub async fn oauth_callback(
 /// once and takes the normal update path. crates.io wraps this in an
 /// update-then-insert transaction; one retry on constraint failure is the
 /// smallest equivalent.
+async fn find_user(
+    db: &sqlx::PgPool,
+    provider_slug: &str,
+    provider_user_id: &str,
+) -> Result<Option<User>, sqlx::Error> {
+    sqlx::query_as::<_, User>("SELECT * FROM users WHERE provider = $1 AND provider_user_id = $2")
+        .bind(provider_slug)
+        .bind(provider_user_id)
+        .fetch_optional(db)
+        .await
+}
+
+fn is_provider_unique_violation(error: &sqlx::Error) -> bool {
+    error.as_database_error().is_some_and(|error| {
+        error.is_unique_violation()
+            && error.constraint() == Some("index_users_by_provider_and_provider_user_id")
+    })
+}
+
 async fn find_or_create_user(
-    db: &mut toasty::Db,
+    db: &sqlx::PgPool,
     provider_slug: &str,
     profile: &crate::oauth::OAuthProfile,
 ) -> Result<User, BoxedAppError> {
-    match User::get_by_provider_and_provider_user_id(
-        db,
-        provider_slug,
-        profile.provider_user_id.clone(),
-    )
-    .await
-    {
-        Ok(existing_user) => login_existing_user(db, existing_user, profile).await,
-        Err(e) if e.is_record_not_found() || e.is_invalid_record_count() => {
-            match insert_new_user(db, provider_slug, profile).await {
-                Ok(user) => Ok(user),
-                // Lost the insert race — the winner's row is visible now, so
-                // take the normal update path. If the retry also fails the
-                // insert error was not a unique violation.
-                Err(insert_err) => match User::get_by_provider_and_provider_user_id(
-                    db,
-                    provider_slug,
-                    profile.provider_user_id.clone(),
-                )
-                .await
-                {
-                    Ok(existing_user) => login_existing_user(db, existing_user, profile).await,
-                    Err(_) => Err(db_error(insert_err)),
-                },
+    match find_user(db, provider_slug, &profile.provider_user_id).await {
+        Ok(Some(existing_user)) => login_existing_user(db, existing_user, profile).await,
+        Ok(None) => match insert_new_user(db, provider_slug, profile).await {
+            Ok(user) => Ok(user),
+            // Lost the insert race — the winner's row is visible now, so
+            // take the normal update path. Other insert errors are real errors.
+            Err(insert_err) if is_provider_unique_violation(&insert_err) => {
+                match find_user(db, provider_slug, &profile.provider_user_id).await {
+                    Ok(Some(existing_user)) => {
+                        login_existing_user(db, existing_user, profile).await
+                    }
+                    Ok(None) | Err(_) => Err(db_error(insert_err)),
+                }
             }
-        }
+            Err(e) => Err(db_error(e)),
+        },
         Err(e) => Err(db_error(e)),
     }
 }
@@ -356,8 +364,8 @@ async fn find_or_create_user(
 /// rejected; otherwise the profile fields are refreshed and the user
 /// returned.
 async fn login_existing_user(
-    db: &mut toasty::Db,
-    mut user: User,
+    db: &sqlx::PgPool,
+    user: User,
     profile: &crate::oauth::OAuthProfile,
 ) -> Result<User, BoxedAppError> {
     // Deactivated accounts may not log back in
@@ -373,47 +381,39 @@ async fn login_existing_user(
         return Err(forbidden(reason));
     }
 
-    toasty::update!(user {
-        login: profile.login.clone(),
-        name: profile.name.clone(),
-        email: profile.email.clone(),
-        avatar_url: profile.avatar_url.clone(),
-        updated_at: jiff::Timestamp::now(),
-    })
-    .exec(db)
+    sqlx::query_as::<_, User>(
+        "UPDATE users SET login = $1, name = $2, email = $3, avatar_url = $4, updated_at = $5 WHERE id = $6 RETURNING *",
+    )
+    .bind(&profile.login)
+    .bind(&profile.name)
+    .bind(&profile.email)
+    .bind(&profile.avatar_url)
+    .bind(jiff::Timestamp::now().to_sqlx())
+    .bind(user.id)
+    .fetch_one(db)
     .await
-    .map_err(db_error)?;
-
-    user.update_from_oauth(
-        profile.login.clone(),
-        profile.name.clone(),
-        profile.email.clone(),
-        profile.avatar_url.clone(),
-    );
-
-    Ok(user)
+    .map_err(db_error)
 }
 
 /// Insert the first-login user row for this OAuth identity.
 async fn insert_new_user(
-    db: &mut toasty::Db,
+    db: &sqlx::PgPool,
     provider_slug: &str,
     profile: &crate::oauth::OAuthProfile,
-) -> Result<User, toasty::Error> {
-    toasty::create!(User {
-        provider: provider_slug.to_string(),
-        provider_user_id: profile.provider_user_id.clone(),
-        login: profile.login.clone(),
-        name: profile.name.clone(),
-        email: profile.email.clone(),
-        avatar_url: profile.avatar_url.clone(),
-        is_active: true,
-        account_lock_reason: None,
-        account_lock_until: None,
-        created_at: jiff::Timestamp::now(),
-        updated_at: jiff::Timestamp::now(),
-    })
-    .exec(db)
+) -> Result<User, sqlx::Error> {
+    let now = jiff::Timestamp::now();
+    sqlx::query_as::<_, User>(
+        "INSERT INTO users (provider, provider_user_id, login, name, email, avatar_url, is_active, account_lock_reason, account_lock_until, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, true, NULL, NULL, $7, $8) RETURNING *",
+    )
+    .bind(provider_slug)
+    .bind(&profile.provider_user_id)
+    .bind(&profile.login)
+    .bind(&profile.name)
+    .bind(&profile.email)
+    .bind(&profile.avatar_url)
+    .bind(now.to_sqlx())
+    .bind(now.to_sqlx())
+    .fetch_one(db)
     .await
 }
 

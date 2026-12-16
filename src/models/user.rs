@@ -6,15 +6,13 @@
 //! stay distinct (no implicit linking by email, which would be an
 //! account-takeover risk with providers that return unverified emails).
 
-use toasty::Model;
+use sqlx::postgres::PgRow;
+use sqlx::Row;
 
-#[derive(Clone, Debug, Model)]
-#[unique(provider, provider_user_id)]
+#[derive(Clone, Debug)]
 pub struct User {
     /// Primary key - auto-generated
-    #[key]
-    #[auto]
-    pub id: u64,
+    pub id: i64,
 
     /// OAuth provider slug that owns this identity (`"github"`, `"google"`,
     /// `"facebook"`)
@@ -52,8 +50,27 @@ pub struct User {
 
     /// Epoch stamped into the session cookie at login; bumping it (see
     /// [`User::bump_session_epoch`]) invalidates all sessions for this user.
-    #[default(0)]
     pub session_epoch: i32,
+}
+
+impl<'r> sqlx::FromRow<'r, PgRow> for User {
+    fn from_row(row: &'r PgRow) -> sqlx::Result<Self> {
+        Ok(Self {
+            id: row.try_get("id")?,
+            provider: row.try_get("provider")?,
+            provider_user_id: row.try_get("provider_user_id")?,
+            login: row.try_get("login")?,
+            name: row.try_get("name")?,
+            email: row.try_get("email")?,
+            avatar_url: row.try_get("avatar_url")?,
+            is_active: row.try_get("is_active")?,
+            account_lock_reason: row.try_get("account_lock_reason")?,
+            account_lock_until: super::optional_timestamp(row, "account_lock_until")?,
+            created_at: super::timestamp(row, "created_at")?,
+            updated_at: super::timestamp(row, "updated_at")?,
+            session_epoch: row.try_get("session_epoch")?,
+        })
+    }
 }
 
 impl User {
@@ -107,15 +124,17 @@ impl User {
     /// Invalidate every outstanding session for this user ("log out
     /// everywhere"): cookies stamped with the old epoch fail the
     /// `enforce_authentication` check on the next request.
-    pub async fn bump_session_epoch(&mut self, db: &mut toasty::Db) -> Result<(), toasty::Error> {
+    pub async fn bump_session_epoch(&mut self, pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
+        use jiff_sqlx::ToSqlx;
+
         let session_epoch = self.session_epoch + 1;
         let updated_at = jiff::Timestamp::now();
-        toasty::update!(self {
-            session_epoch,
-            updated_at,
-        })
-        .exec(db)
-        .await?;
+        sqlx::query("UPDATE users SET session_epoch = $1, updated_at = $2 WHERE id = $3")
+            .bind(session_epoch)
+            .bind(updated_at.to_sqlx())
+            .bind(self.id)
+            .execute(pool)
+            .await?;
         self.session_epoch = session_epoch;
         self.updated_at = updated_at;
         Ok(())

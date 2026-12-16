@@ -43,9 +43,9 @@ pub async fn dashboard(
     // For a read-only page you may instead allow tokens with AuthCheck::new().
     AuthCheck::only_cookie().check(&auth)?;
 
-    let mut db = state.0.database.db_clone();
-    let posts = Post::filter(Post::fields().user_id().eq(user_id))
-        .exec(&mut db)
+    let posts = sqlx::query_as::<_, Post>("SELECT * FROM posts WHERE user_id = $1")
+        .bind(user_id)
+        .fetch_all(state.0.database.pool())
         .await
         .map_err(db_error)?;
 
@@ -114,13 +114,15 @@ API-style protected routes return `401 Unauthorized` through the existing error 
 Authentication is not object-level authorization. When reading, updating, or deleting a user-owned row, include the authenticated user ID in the query:
 
 ```rust
-let post = Post::filter(Post::fields().id().eq(post_id))
-    .filter(Post::fields().user_id().eq(user_id))
-    .first()
-    .exec(&mut db)
-    .await
-    .map_err(db_error)?
-    .ok_or_else(not_found)?;
+let post = sqlx::query_as::<_, Post>(
+    "SELECT * FROM posts WHERE id = $1 AND user_id = $2",
+)
+.bind(post_id)
+.bind(user_id)
+.fetch_optional(state.0.database.pool())
+.await
+.map_err(db_error)?
+.ok_or_else(not_found)?;
 ```
 
 Returning 404 for another user's object avoids exposing whether the object exists.

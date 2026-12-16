@@ -231,10 +231,10 @@ async fn oauth_authorize_without_session_succeeds() {
 #[tokio::test]
 async fn csrf_protected_route_with_session_but_no_csrf_returns_error() {
     let app = TestApp::new().await;
-    let mut db = app.db().db_clone();
+    let db = app.db().pool();
     let user = app
         .user_builder("csrfless_user")
-        .build(&mut db)
+        .build(db)
         .await
         .expect("Failed to create user");
 
@@ -260,10 +260,10 @@ async fn csrf_protected_route_with_session_but_no_csrf_returns_error() {
 #[tokio::test]
 async fn csrf_protected_route_with_valid_csrf_succeeds() {
     let app = TestApp::new().await;
-    let mut db = app.db().db_clone();
+    let db = app.db().pool();
     let user = app
         .user_builder("csrf_user")
-        .build(&mut db)
+        .build(db)
         .await
         .expect("Failed to create user");
 
@@ -292,10 +292,10 @@ async fn csrf_protected_route_with_valid_csrf_succeeds() {
 #[tokio::test]
 async fn malformed_json_returns_error() {
     let app = TestApp::new().await;
-    let mut db = app.db().db_clone();
+    let db = app.db().pool();
     let user = app
         .user_builder("malformed_json_user")
-        .build(&mut db)
+        .build(db)
         .await
         .expect("Failed to create user");
 
@@ -351,7 +351,7 @@ async fn htmx_requests_render_partial_templates() {
 #[tokio::test]
 async fn locked_user_with_valid_session_is_forbidden() {
     let app = TestApp::new().await;
-    let mut db = app.db().db_clone();
+    let db = app.db().pool();
 
     let user = app
         .user_builder("locked_session_user")
@@ -363,7 +363,7 @@ async fn locked_user_with_valid_session_is_forbidden() {
                     .unwrap(),
             ),
         )
-        .build(&mut db)
+        .build(db)
         .await
         .expect("Failed to create user");
 
@@ -378,12 +378,12 @@ async fn locked_user_with_valid_session_is_forbidden() {
 #[tokio::test]
 async fn inactive_user_with_valid_session_is_forbidden() {
     let app = TestApp::new().await;
-    let mut db = app.db().db_clone();
+    let db = app.db().pool();
 
     let user = app
         .user_builder("inactive_session_user")
         .inactive()
-        .build(&mut db)
+        .build(db)
         .await
         .expect("Failed to create user");
 
@@ -401,7 +401,7 @@ async fn inactive_user_with_valid_session_is_forbidden() {
 #[tokio::test]
 async fn locked_user_can_access_public_routes() {
     let app = TestApp::new().await;
-    let mut db = app.db().db_clone();
+    let db = app.db().pool();
 
     let user = app
         .user_builder("locked_public_user")
@@ -413,7 +413,7 @@ async fn locked_user_can_access_public_routes() {
                     .unwrap(),
             ),
         )
-        .build(&mut db)
+        .build(db)
         .await
         .expect("Failed to create user");
 
@@ -432,12 +432,12 @@ async fn locked_user_can_access_public_routes() {
 #[tokio::test]
 async fn inactive_user_can_access_public_routes() {
     let app = TestApp::new().await;
-    let mut db = app.db().db_clone();
+    let db = app.db().pool();
 
     let user = app
         .user_builder("inactive_public_user")
         .inactive()
-        .build(&mut db)
+        .build(db)
         .await
         .expect("Failed to create user");
 
@@ -494,10 +494,10 @@ async fn bumping_session_epoch_invalidates_outstanding_sessions() {
     use crate::tests::request_helper::encode_session_header;
 
     let app = TestApp::new().await;
-    let mut db = app.db().db_clone();
+    let db = app.db().pool().clone();
     let mut user = app
         .user_builder("epoch_user")
-        .build(&mut db)
+        .build(&db)
         .await
         .expect("Failed to create user");
 
@@ -508,7 +508,7 @@ async fn bumping_session_epoch_invalidates_outstanding_sessions() {
     let response = cookie_user.get::<serde_json::Value>("/api/v1/tokens").await;
     response.assert_status(StatusCode::OK);
 
-    user.bump_session_epoch(&mut db)
+    user.bump_session_epoch(&db)
         .await
         .expect("Failed to bump session epoch");
 

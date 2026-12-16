@@ -15,14 +15,14 @@ pub enum Authentication {
     /// Cookie-based session authentication
     Cookie {
         /// The user ID from the session
-        user_id: u64,
+        user_id: i64,
     },
     /// API token authentication
     Token {
         /// The user ID associated with the token
-        user_id: u64,
+        user_id: i64,
         /// The token ID
-        token_id: u64,
+        token_id: i64,
         /// The API token with scopes
         api_token: Arc<ApiToken>,
     },
@@ -30,7 +30,7 @@ pub enum Authentication {
 
 impl Authentication {
     /// Get the user ID regardless of authentication method
-    pub fn user_id(&self) -> u64 {
+    pub fn user_id(&self) -> i64 {
         match self {
             Authentication::Cookie { user_id } => *user_id,
             Authentication::Token { user_id, .. } => *user_id,

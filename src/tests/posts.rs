@@ -8,13 +8,13 @@ use serde_json::{json, Value};
 
 /// Helper to set up an authenticated user with CSRF token.
 /// Returns (cookie_user, csrf_token, user_id).
-async fn setup_auth_user() -> (CookieUser, String, u64) {
+async fn setup_auth_user() -> (CookieUser, String, i64) {
     let app = TestApp::new().await;
-    let mut db = app.db().db_clone();
+    let db = app.db().pool();
 
     let user = app
         .user_builder("post_test_user")
-        .build(&mut db)
+        .build(db)
         .await
         .expect("Failed to create user");
 
@@ -94,19 +94,19 @@ async fn list_posts_returns_user_posts() {
     let (cookie_user, _csrf_token, user_id) = setup_auth_user().await;
 
     // Insert posts directly into DB
-    let mut db = cookie_user.app().db().db_clone();
+    let db = cookie_user.app().db().pool();
     cookie_user
         .app()
         .post_builder(user_id, "Post 1")
         .published(true)
-        .build(&mut db)
+        .build(db)
         .await
         .expect("Failed to create post 1");
     cookie_user
         .app()
         .post_builder(user_id, "Post 2")
         .published(true)
-        .build(&mut db)
+        .build(db)
         .await
         .expect("Failed to create post 2");
 
@@ -122,21 +122,21 @@ async fn list_posts_returns_user_posts() {
 #[tokio::test]
 async fn list_posts_excludes_unpublished_drafts() {
     let app = TestApp::new().await;
-    let mut db = app.db().db_clone();
+    let db = app.db().pool();
 
     let user = app
         .user_builder("draft_author")
-        .build(&mut db)
+        .build(db)
         .await
         .expect("Failed to create user");
 
     app.post_builder(user.id, "Published Post")
         .published(true)
-        .build(&mut db)
+        .build(db)
         .await
         .expect("Failed to create published post");
     app.post_builder(user.id, "Draft Post")
-        .build(&mut db)
+        .build(db)
         .await
         .expect("Failed to create draft post");
 
@@ -157,18 +157,18 @@ async fn list_posts_excludes_unpublished_drafts() {
 #[tokio::test]
 async fn list_posts_returns_newest_first() {
     let app = TestApp::new().await;
-    let mut db = app.db().db_clone();
+    let db = app.db().pool();
 
     let user = app
         .user_builder("ordering_author")
-        .build(&mut db)
+        .build(db)
         .await
         .expect("Failed to create user");
 
     for title in ["Oldest", "Middle", "Newest"] {
         app.post_builder(user.id, title)
             .published(true)
-            .build(&mut db)
+            .build(db)
             .await
             .expect("Failed to create post");
     }
@@ -187,29 +187,29 @@ async fn list_posts_returns_newest_first() {
 #[tokio::test]
 async fn list_posts_returns_all_posts() {
     let app = TestApp::new().await;
-    let mut db = app.db().db_clone();
+    let db = app.db().pool();
 
     // Create two users
     let user1 = app
         .user_builder("user1")
-        .build(&mut db)
+        .build(db)
         .await
         .expect("Failed to create user1");
     let user2 = app
         .user_builder("user2")
-        .build(&mut db)
+        .build(db)
         .await
         .expect("Failed to create user2");
 
     // Create posts for both users
     app.post_builder(user1.id, "User1 Post")
         .published(true)
-        .build(&mut db)
+        .build(db)
         .await
         .expect("Failed to create post for user1");
     app.post_builder(user2.id, "User2 Post")
         .published(true)
-        .build(&mut db)
+        .build(db)
         .await
         .expect("Failed to create post for user2");
 
@@ -246,13 +246,13 @@ async fn list_posts_clamps_extreme_pagination_inputs() {
 async fn show_post_returns_post_details() {
     let (cookie_user, _csrf_token, user_id) = setup_auth_user().await;
 
-    let mut db = cookie_user.app().db().db_clone();
+    let db = cookie_user.app().db().pool();
     let post = cookie_user
         .app()
         .post_builder(user_id, "Show Me")
         .content("Detailed content")
         .published(true)
-        .build(&mut db)
+        .build(db)
         .await
         .expect("Failed to create post");
 
@@ -280,18 +280,18 @@ async fn show_post_returns_404_for_nonexistent() {
 #[tokio::test]
 async fn show_post_returns_public_post_details() {
     let app = TestApp::new().await;
-    let mut db = app.db().db_clone();
+    let db = app.db().pool();
 
     let user1 = app
         .user_builder("owner")
-        .build(&mut db)
+        .build(db)
         .await
         .expect("Failed to create owner");
 
     let post = app
         .post_builder(user1.id, "Owner's Post")
         .published(true)
-        .build(&mut db)
+        .build(db)
         .await
         .expect("Failed to create post");
 
@@ -316,17 +316,17 @@ async fn show_post_returns_public_post_details() {
 #[tokio::test]
 async fn show_post_returns_404_for_unpublished_post() {
     let app = TestApp::new().await;
-    let mut db = app.db().db_clone();
+    let db = app.db().pool();
 
     let user = app
         .user_builder("draft_owner")
-        .build(&mut db)
+        .build(db)
         .await
         .expect("Failed to create user");
 
     let post = app
         .post_builder(user.id, "Draft Post")
-        .build(&mut db)
+        .build(db)
         .await
         .expect("Failed to create post");
 
@@ -342,12 +342,12 @@ async fn show_post_returns_404_for_unpublished_post() {
 async fn update_post_returns_updated_post() {
     let (cookie_user, csrf_token, user_id) = setup_auth_user().await;
 
-    let mut db = cookie_user.app().db().db_clone();
+    let db = cookie_user.app().db().pool();
     let post = cookie_user
         .app()
         .post_builder(user_id, "Original Title")
         .content("Original content")
-        .build(&mut db)
+        .build(db)
         .await
         .expect("Failed to create post");
 
@@ -394,11 +394,11 @@ async fn update_post_returns_404_for_nonexistent() {
 async fn update_post_with_empty_title_returns_400() {
     let (cookie_user, csrf_token, user_id) = setup_auth_user().await;
 
-    let mut db = cookie_user.app().db().db_clone();
+    let db = cookie_user.app().db().pool();
     let post = cookie_user
         .app()
         .post_builder(user_id, "Title")
-        .build(&mut db)
+        .build(db)
         .await
         .expect("Failed to create post");
 
@@ -421,11 +421,11 @@ async fn update_post_with_empty_title_returns_400() {
 async fn delete_post_returns_204() {
     let (cookie_user, csrf_token, user_id) = setup_auth_user().await;
 
-    let mut db = cookie_user.app().db().db_clone();
+    let db = cookie_user.app().db().pool();
     let post = cookie_user
         .app()
         .post_builder(user_id, "Delete Me")
-        .build(&mut db)
+        .build(db)
         .await
         .expect("Failed to create post");
 
@@ -458,22 +458,22 @@ async fn delete_post_returns_404_for_nonexistent() {
 #[tokio::test]
 async fn delete_post_returns_404_for_other_users_post() {
     let app = TestApp::new().await;
-    let mut db = app.db().db_clone();
+    let db = app.db().pool();
 
     let user1 = app
         .user_builder("owner")
-        .build(&mut db)
+        .build(db)
         .await
         .expect("Failed to create owner");
     let user2 = app
         .user_builder("deleter")
-        .build(&mut db)
+        .build(db)
         .await
         .expect("Failed to create deleter");
 
     let post = app
         .post_builder(user1.id, "Owner's Post")
-        .build(&mut db)
+        .build(db)
         .await
         .expect("Failed to create post");
 
@@ -493,11 +493,11 @@ async fn delete_post_returns_404_for_other_users_post() {
 async fn publish_post_sets_published_true() {
     let (cookie_user, csrf_token, user_id) = setup_auth_user().await;
 
-    let mut db = cookie_user.app().db().db_clone();
+    let db = cookie_user.app().db().pool();
     let post = cookie_user
         .app()
         .post_builder(user_id, "Publish Me")
-        .build(&mut db)
+        .build(db)
         .await
         .expect("Failed to create post");
 
@@ -535,12 +535,12 @@ async fn publish_post_returns_404_for_nonexistent() {
 async fn unpublish_post_sets_published_false() {
     let (cookie_user, csrf_token, user_id) = setup_auth_user().await;
 
-    let mut db = cookie_user.app().db().db_clone();
+    let db = cookie_user.app().db().pool();
     let post = cookie_user
         .app()
         .post_builder(user_id, "Unpublish Me")
         .published(true)
-        .build(&mut db)
+        .build(db)
         .await
         .expect("Failed to create post");
 
@@ -589,11 +589,11 @@ async fn posts_require_authentication() {
 #[tokio::test]
 async fn create_post_without_csrf_returns_error() {
     let app = TestApp::new().await;
-    let mut db = app.db().db_clone();
+    let db = app.db().pool();
 
     let user = app
         .user_builder("no_csrf_user")
-        .build(&mut db)
+        .build(db)
         .await
         .expect("Failed to create user");
 

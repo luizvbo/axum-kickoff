@@ -43,11 +43,9 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use toasty::sql;
-use toasty::stmt::Value;
+use jiff_sqlx::ToSqlx;
 
 use crate::db::Database;
-use crate::models::RateLimitBucket;
 
 /// Actions that can be rate limited
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -188,30 +186,22 @@ impl RateLimiter {
         let initial_tokens = config.burst.saturating_sub(1);
         let rate = config.rate.as_secs_f64();
 
-        let mut db = self.database.db_clone();
-
-        let query = sql::query(POSTGRES_TAKE_SQL)
+        let tokens = sqlx::query_scalar::<_, i32>(POSTGRES_TAKE_SQL)
             .bind(&bucket_key)
             .bind(action.as_str())
             .bind(bucket_id)
             .bind(initial_tokens)
-            .bind(Value::Timestamp(now))
+            .bind(now.to_sqlx())
             .bind(rate)
-            .bind(config.burst);
-
-        let rows = query.exec(&mut db).await.map_err(|e| RateLimitError {
-            action,
-            retry_after: config.rate,
-            limited: false,
-            source: Some(e),
-        })?;
-
-        let tokens = parse_returned_tokens(rows).ok_or_else(|| RateLimitError {
-            action,
-            retry_after: config.rate,
-            limited: false,
-            source: None,
-        })?;
+            .bind(config.burst)
+            .fetch_one(self.database.pool())
+            .await
+            .map_err(|e| RateLimitError {
+                action,
+                retry_after: config.rate,
+                limited: false,
+                source: Some(e),
+            })?;
 
         if tokens < 0 {
             Err(RateLimitError {
@@ -235,22 +225,19 @@ impl RateLimiter {
     }
 
     /// Clear all rate limit buckets (useful for testing)
-    pub async fn clear_all(&self) -> Result<(), toasty::Error> {
-        let mut db = self.database.db_clone();
-        RateLimitBucket::filter(RateLimitBucket::fields().bucket_key().ne(String::new()))
-            .delete()
-            .exec(&mut db)
+    pub async fn clear_all(&self) -> Result<(), sqlx::Error> {
+        sqlx::query("DELETE FROM rate_limit_buckets")
+            .execute(self.database.pool())
             .await?;
         Ok(())
     }
 
     /// Clear rate limit bucket for a specific key
-    pub async fn clear_key(&self, key: &str, action: LimitedAction) -> Result<(), toasty::Error> {
+    pub async fn clear_key(&self, key: &str, action: LimitedAction) -> Result<(), sqlx::Error> {
         let bucket_key = format!("{}:{}", action.as_str(), key);
-        let mut db = self.database.db_clone();
-        RateLimitBucket::filter(RateLimitBucket::fields().bucket_key().eq(bucket_key))
-            .delete()
-            .exec(&mut db)
+        sqlx::query("DELETE FROM rate_limit_buckets WHERE bucket_key = $1")
+            .bind(bucket_key)
+            .execute(self.database.pool())
             .await?;
         Ok(())
     }
@@ -289,11 +276,6 @@ const POSTGRES_TAKE_SQL: &str = r#"
     RETURNING tokens
 "#;
 
-fn parse_returned_tokens(rows: Vec<Value>) -> Option<i32> {
-    let record = rows.into_iter().next()?.as_record()?.clone();
-    record.fields.into_iter().next()?.to_i32()
-}
-
 #[derive(Debug)]
 pub struct RateLimitError {
     pub action: LimitedAction,
@@ -302,7 +284,7 @@ pub struct RateLimitError {
     /// or decode failures, which callers should treat as infrastructure
     /// errors (fail open + log) rather than `429`s.
     limited: bool,
-    source: Option<toasty::Error>,
+    source: Option<sqlx::Error>,
 }
 
 impl RateLimitError {

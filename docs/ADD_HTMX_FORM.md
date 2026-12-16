@@ -160,25 +160,26 @@ The existing contact example is anonymous, so it relies on `SameSite=Lax`, origi
 
 ## 6. Database-backed forms
 
-For a mutation that writes to the database, take `State(state): State<AppState>` and use the same Toasty patterns as `src/controllers/post.rs`:
+For a mutation that writes to the database, take `State(state): State<AppState>` and use the same SQLx patterns as `src/controllers/post.rs`:
 
 ```rust
-let mut db = state.0.database.db_clone();
+use jiff_sqlx::ToSqlx;
 
-toasty::create!(Post {
-    user_id,
-    title: form.title,
-    content: form.content,
-    published: false,
-    created_at: jiff::Timestamp::now(),
-    updated_at: jiff::Timestamp::now(),
-})
-.exec(&mut db)
+let now = jiff::Timestamp::now();
+sqlx::query(
+    "INSERT INTO posts (user_id, title, content, published, created_at, updated_at) VALUES ($1, $2, $3, false, $4, $5)",
+)
+.bind(user_id)
+.bind(form.title)
+.bind(form.content)
+.bind(now.to_sqlx())
+.bind(now.to_sqlx())
+.execute(state.0.database.pool())
 .await
 .map_err(db_error)?;
 ```
 
-Use ownership-aware filters when updating existing records; see [Add a Protected Route](ADD_PROTECTED_ROUTE.md).
+Use ownership-aware `WHERE` clauses when updating existing records; see [Add a Protected Route](ADD_PROTECTED_ROUTE.md).
 
 ## Testing
 

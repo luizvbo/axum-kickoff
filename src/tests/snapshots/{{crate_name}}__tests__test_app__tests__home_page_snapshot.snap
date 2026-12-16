@@ -56,7 +56,7 @@ expression: body
             <h2 class="section-title">About</h2>
             <p class="section-text">
                 [APP_NAME] provides a solid foundation for building web applications using
-                <strong>Axum</strong>, <strong>Toasty ORM</strong>, and other best-in-class Rust crates.
+                <strong>Axum</strong>, <strong>SQLx</strong>, and other best-in-class Rust crates.
                 It follows the architectural patterns and best practices from
                 <a href="https://github.com/rust-lang/crates.io">crates.io</a>, the official Rust package registry.
             </p>
@@ -72,8 +72,8 @@ expression: body
                 </div>
                 <div class="tech-card">
                     <div class="tech-icon">🗄️</div>
-                    <h3>Toasty 0.11</h3>
-                    <p>Type-safe ORM with PostgreSQL support</p>
+                    <h3>SQLx 0.9</h3>
+                    <p>Async SQL toolkit with PostgreSQL support</p>
                 </div>
                 <div class="tech-card">
                     <div class="tech-icon">🎨</div>

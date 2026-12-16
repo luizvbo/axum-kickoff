@@ -7,8 +7,8 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Json},
 };
+use jiff_sqlx::ToSqlx;
 use serde::{Deserialize, Serialize};
-use toasty::sql;
 use utoipa::{IntoParams, ToSchema};
 
 use crate::app::AppState;
@@ -18,8 +18,8 @@ use crate::models::ApiToken;
 use crate::util::auth::{AuthCheck, Authentication};
 use crate::util::errors::{bad_request, db_error, AppResult};
 use crate::util::pagination::resolve as resolve_pagination;
-use crate::util::ApiResponse;
 use crate::util::PlainToken;
+use crate::util::{path_id, ApiResponse};
 
 /// Request body for creating a new API token
 #[derive(Debug, Deserialize, ToSchema)]
@@ -118,7 +118,7 @@ pub struct CreateTokenResponse {
     /// The plain text token (only shown once)
     pub token: String,
     /// The token ID
-    pub id: u64,
+    pub id: i64,
     /// The token name
     pub name: String,
     /// The date and time when the token was created
@@ -135,7 +135,7 @@ pub struct CreateTokenResponse {
 #[derive(Debug, Serialize, ToSchema)]
 pub struct TokenListItem {
     /// The token ID
-    pub id: u64,
+    pub id: i64,
     /// The token name
     pub name: String,
     /// The date and time when the token was created
@@ -196,52 +196,62 @@ pub async fn create_token(
         .as_ref()
         .and_then(|scopes| serde_json::to_string(scopes).ok());
 
-    let mut db = state.0.database.db_clone();
-    let mut tx = db.transaction().await.map_err(db_error)?;
+    let mut tx = state.0.database.pool().begin().await.map_err(db_error)?;
 
     // Serialize token creation for this user so the count-and-insert cap is
     // atomic. The user row lock is held only for this short transaction.
-    sql::query("SELECT id FROM users WHERE id = $1 FOR UPDATE")
+    if let Err(e) = sqlx::query("SELECT id FROM users WHERE id = $1 FOR UPDATE")
         .bind(user_id)
-        .exec(&mut tx)
+        .execute(&mut *tx)
         .await
-        .map_err(db_error)?;
+    {
+        let _ = tx.rollback().await;
+        return Err(db_error(e));
+    }
 
     // Bound token accumulation per user like crates.io; revoked and expired
     // tokens no longer count against the cap.
-    let active_tokens = ApiToken::filter(ApiToken::fields().user_id().eq(user_id))
-        .filter(ApiToken::fields().revoked().eq(false))
-        .filter(
-            ApiToken::fields()
-                .expired_at()
-                .is_none()
-                .or(ApiToken::fields().expired_at().gt(jiff::Timestamp::now())),
-        )
-        .count()
-        .exec(&mut tx)
-        .await
-        .map_err(db_error)?;
+    let active_tokens = match sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM api_tokens WHERE user_id = $1 AND revoked = false AND (expired_at IS NULL OR expired_at > $2)",
+    )
+    .bind(user_id)
+    .bind(jiff::Timestamp::now().to_sqlx())
+    .fetch_one(&mut *tx)
+    .await
+    {
+        Ok(count) => count,
+        Err(e) => {
+            let _ = tx.rollback().await;
+            return Err(db_error(e));
+        }
+    };
 
     if active_tokens >= MAX_TOKENS_PER_USER {
+        let _ = tx.rollback().await;
         return Err(bad_request(format!(
             "Token limit reached: a user can have at most {MAX_TOKENS_PER_USER} active tokens"
         )));
     }
 
-    let token_record = toasty::create!(ApiToken {
-        user_id,
-        name: validated.name.clone(),
-        token: hashed_token.as_bytes().to_vec(),
-        created_at: jiff::Timestamp::now(),
-        last_used_at: None,
-        revoked: false,
-        resource_scopes: resource_scopes_json,
-        action_scopes: action_scopes_json,
-        expired_at: validated.expires_at,
-    })
-    .exec(&mut tx)
+    let token_record = match sqlx::query_as::<_, ApiToken>(
+        "INSERT INTO api_tokens (user_id, name, token, created_at, revoked, resource_scopes, action_scopes, expired_at) VALUES ($1, $2, $3, $4, false, $5, $6, $7) RETURNING *",
+    )
+    .bind(user_id)
+    .bind(validated.name.clone())
+    .bind(hashed_token.as_bytes())
+    .bind(jiff::Timestamp::now().to_sqlx())
+    .bind(resource_scopes_json)
+    .bind(action_scopes_json)
+    .bind(validated.expires_at.map(|ts| ts.to_sqlx()))
+    .fetch_one(&mut *tx)
     .await
-    .map_err(db_error)?;
+    {
+        Ok(token) => token,
+        Err(e) => {
+            let _ = tx.rollback().await;
+            return Err(db_error(e));
+        }
+    };
 
     tx.commit().await.map_err(db_error)?;
 
@@ -294,7 +304,7 @@ pub struct ListTokensResponse {
 
 /// Maximum active (non-revoked, non-expired) API tokens per user —
 /// crates.io uses the same cap.
-const MAX_TOKENS_PER_USER: u64 = 500;
+const MAX_TOKENS_PER_USER: i64 = 500;
 
 /// Expired tokens stay listed for this grace window before `list_tokens`
 /// filters them out; `CleanupJob` deletes them for good past it.
@@ -328,29 +338,22 @@ pub async fn list_tokens(
 
     let (page, per_page, offset) = resolve_pagination(params.page, params.per_page);
 
-    let mut db = state.0.database.db_clone();
-
-    // Query tokens for the user using Toasty's filter API with pagination.
     // A deterministic order keeps page boundaries stable. Revoked tokens are
     // hidden entirely and expired tokens drop off after the grace window,
     // matching crates.io's token list.
     let expired_cutoff = jiff::Timestamp::now()
         .checked_sub(EXPIRED_TOKEN_LIST_GRACE)
         .unwrap_or(jiff::Timestamp::UNIX_EPOCH);
-    let tokens = ApiToken::filter(ApiToken::fields().user_id().eq(user_id))
-        .filter(ApiToken::fields().revoked().eq(false))
-        .filter(
-            ApiToken::fields()
-                .expired_at()
-                .is_none()
-                .or(ApiToken::fields().expired_at().gt(expired_cutoff)),
-        )
-        .order_by(ApiToken::fields().id().desc())
-        .limit(per_page)
-        .offset(offset)
-        .exec(&mut db)
-        .await
-        .map_err(db_error)?;
+    let tokens = sqlx::query_as::<_, ApiToken>(
+        "SELECT * FROM api_tokens WHERE user_id = $1 AND revoked = false AND (expired_at IS NULL OR expired_at > $2) ORDER BY id DESC LIMIT $3 OFFSET $4",
+    )
+    .bind(user_id)
+    .bind(expired_cutoff.to_sqlx())
+    .bind(per_page as i64)
+    .bind(offset as i64)
+    .fetch_all(state.0.database.pool())
+    .await
+    .map_err(db_error)?;
 
     let data: Vec<TokenListItem> = tokens
         .into_iter()
@@ -410,25 +413,19 @@ pub async fn revoke_token(
     State(state): State<AppState>,
     Path(token_id): Path<u64>,
 ) -> AppResult<impl IntoResponse> {
+    let token_id = path_id(token_id)?;
     AuthCheck::only_cookie().check(&auth)?;
 
-    let mut db = state.0.database.db_clone();
-
-    // Find the token and verify it belongs to the user
-    let token = ApiToken::filter(ApiToken::fields().id().eq(token_id))
-        .filter(ApiToken::fields().user_id().eq(user_id))
-        .first()
-        .exec(&mut db)
-        .await
-        .map_err(db_error)?
-        .ok_or_else(crate::util::errors::not_found)?;
-
-    // Mark the token as revoked using toasty::update!
-    let mut token = token;
-    toasty::update!(token { revoked: true })
-        .exec(&mut db)
+    let result = sqlx::query("UPDATE api_tokens SET revoked = true WHERE id = $1 AND user_id = $2")
+        .bind(token_id)
+        .bind(user_id)
+        .execute(state.0.database.pool())
         .await
         .map_err(db_error)?;
+
+    if result.rows_affected() == 0 {
+        return Err(crate::util::errors::not_found());
+    }
 
     Ok(StatusCode::NO_CONTENT)
 }

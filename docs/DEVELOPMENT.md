@@ -52,7 +52,7 @@ This guide covers development workflow, coding standards, and contribution guide
 │   │   ├── api_token.rs # API token authentication
 │   │   ├── security_headers.rs # Security headers
 │   │   └── ...          # Other middleware
-│   ├── models/          # Database models (Toasty)
+│   ├── models/          # Database row types
 │   │   ├── user.rs      # User model
 │   │   ├── token.rs     # API token model
 │   │   └── post.rs      # Post model
@@ -141,24 +141,21 @@ pub async fn create_post(
 
 ### Database Models
 
-Use Toasty ORM for database models:
+Use plain row structs with SQLx queries:
 
 ```rust
-use toasty::Model;
-
-#[derive(Model, Debug)]
 pub struct User {
-    #[pk]
-    pub id: Id<User>,
-
+    pub id: i64,
     pub provider: String,
     pub provider_user_id: String,
     pub login: String,
     pub avatar_url: Option<String>,
-
-    pub created_at: DateTime,
+    pub created_at: jiff::Timestamp,
 }
 ```
+
+Queries are handwritten SQL at the call site, decoded into these structs.
+See [Database Documentation](DATABASE.md) before adding or changing one.
 
 ### Documentation
 
@@ -236,31 +233,21 @@ See [Testing Documentation](TESTING.md) for detailed testing guidelines.
 
 ## Database Migrations
 
-### Toasty Schema
+Migrations are handwritten PostgreSQL SQL files directly under `migrations/`,
+named `<version>_<description>.sql`. SQLx does not infer schema changes from
+the Rust structs.
 
-Database models are defined in `src/models/` using Toasty macros. The schema is managed automatically by Toasty.
+For a schema change:
 
-### Generating Models
+1. Run `sqlx migrate add <name>`
+2. Write the SQL in the generated migration file
+3. Apply it locally with `sqlx migrate run` or `cargo run --bin {{project-name}} -- migrate`
+4. Update the row struct and query call sites
+5. Run the PostgreSQL-backed test suite
 
-```bash
-# Generate models from schema
-cargo run --bin {{project-name}} -- migrate migration generate
-```
-
-Migrations are written as PostgreSQL SQL into the `migrations/` directory
-configured by `migration.path` in `Toasty.toml`. `generate` renders SQL
-through the connected PostgreSQL driver, so regenerate against PostgreSQL.
-
-Tests don't use these files: they create schema via `Db::push_schema()` in a
-per-test PostgreSQL schema.
-
-### Manual Database Changes
-
-For manual database changes:
-
-1. Update model definitions in `src/models/`
-2. Run Toasty to regenerate
-3. Run the PostgreSQL-backed test suite
+Tests use the same embedded migration files inside a per-test PostgreSQL
+schema. Release binaries embed the migrations at compile time and can apply
+them without the `migrations/` directory on disk.
 
 ## Adding New Features
 
@@ -282,12 +269,11 @@ For manual database changes:
 
 ### Adding New Model
 
-1. Create model file in `src/models/`
-2. Define model with Toasty macros
-3. Run Toasty to regenerate
-4. Add CRUD operations
-5. Add tests
-6. Update documentation
+1. Add and apply a handwritten SQL migration
+2. Create the row struct in `src/models/`
+3. Add SQLx query call sites
+4. Add tests
+5. Update documentation
 
 ## Git Workflow
 
@@ -350,7 +336,7 @@ cargo flamegraph --bin {{project-name}} -- server
 - Use indexes on frequently queried fields
 - Use connection pooling
 - Consider read replicas for high read volume
-- Use prepared statements (handled by Toasty)
+- Use parameterized SQLx queries
 
 ### Caching
 
@@ -364,7 +350,7 @@ Consider caching for:
 ### Security Checklist
 
 - [ ] Input validation on all endpoints
-- [ ] SQL injection prevention (use Toasty ORM)
+- [ ] SQL injection prevention (bind parameters with SQLx)
 - [ ] XSS prevention (use CSP and template escaping)
 - [ ] CSRF protection (use SameSite cookies)
 - [ ] Rate limiting on sensitive endpoints
@@ -524,7 +510,7 @@ not shipped to generated projects.
 
 - [Rust Documentation](https://doc.rust-lang.org/)
 - [Axum Documentation](https://docs.rs/axum/)
-- [Toasty Documentation](https://github.com/stepchowfun/toasty)
+- [SQLx Documentation](https://github.com/launchbadge/sqlx)
 - [Tokio Documentation](https://tokio.rs/)
 - [Tracing Documentation](https://docs.rs/tracing/)
 

@@ -10,13 +10,13 @@ use serde_json::{json, Value};
 
 /// Helper to set up an authenticated user with CSRF token.
 /// Returns (cookie_user, csrf_token, user_id).
-async fn setup_auth_user() -> (CookieUser, String, u64) {
+async fn setup_auth_user() -> (CookieUser, String, i64) {
     let app = TestApp::new().await;
-    let mut db = app.db().db_clone();
+    let db = app.db().pool();
 
     let user = app
         .user_builder("token_test_user")
-        .build(&mut db)
+        .build(db)
         .await
         .expect("Failed to create user");
 
@@ -108,17 +108,17 @@ async fn list_tokens_returns_user_tokens() {
     let (cookie_user, _csrf_token, user_id) = setup_auth_user().await;
 
     // Insert tokens directly into DB
-    let mut db = cookie_user.app().db().db_clone();
+    let db = cookie_user.app().db().pool();
     cookie_user
         .app()
         .token_builder(user_id, "token-1")
-        .build(&mut db)
+        .build(db)
         .await
         .expect("Failed to create token 1");
     cookie_user
         .app()
         .token_builder(user_id, "token-2")
-        .build(&mut db)
+        .build(db)
         .await
         .expect("Failed to create token 2");
 
@@ -134,25 +134,25 @@ async fn list_tokens_returns_user_tokens() {
 #[tokio::test]
 async fn list_tokens_only_returns_own_tokens() {
     let app = TestApp::new().await;
-    let mut db = app.db().db_clone();
+    let db = app.db().pool();
 
     let user1 = app
         .user_builder("user1")
-        .build(&mut db)
+        .build(db)
         .await
         .expect("Failed to create user1");
     let user2 = app
         .user_builder("user2")
-        .build(&mut db)
+        .build(db)
         .await
         .expect("Failed to create user2");
 
     app.token_builder(user1.id, "user1-token")
-        .build(&mut db)
+        .build(db)
         .await
         .expect("Failed to create token for user1");
     app.token_builder(user2.id, "user2-token")
-        .build(&mut db)
+        .build(db)
         .await
         .expect("Failed to create token for user2");
 
@@ -174,11 +174,11 @@ async fn list_tokens_only_returns_own_tokens() {
 async fn revoke_token_returns_204() {
     let (cookie_user, csrf_token, user_id) = setup_auth_user().await;
 
-    let mut db = cookie_user.app().db().db_clone();
+    let db = cookie_user.app().db().pool();
     let (token, _plain) = cookie_user
         .app()
         .token_builder(user_id, "revoke-me")
-        .build(&mut db)
+        .build(db)
         .await
         .expect("Failed to create token");
 
@@ -215,22 +215,22 @@ async fn revoke_token_returns_404_for_nonexistent() {
 #[tokio::test]
 async fn revoke_token_returns_404_for_other_users_token() {
     let app = TestApp::new().await;
-    let mut db = app.db().db_clone();
+    let db = app.db().pool();
 
     let user1 = app
         .user_builder("owner")
-        .build(&mut db)
+        .build(db)
         .await
         .expect("Failed to create owner");
     let user2 = app
         .user_builder("revoker")
-        .build(&mut db)
+        .build(db)
         .await
         .expect("Failed to create revoker");
 
     let (token, _plain) = app
         .token_builder(user1.id, "owner-token")
-        .build(&mut db)
+        .build(db)
         .await
         .expect("Failed to create token");
 
@@ -275,11 +275,11 @@ async fn list_tokens_requires_authentication() {
 #[tokio::test]
 async fn create_token_without_csrf_returns_error() {
     let app = TestApp::new().await;
-    let mut db = app.db().db_clone();
+    let db = app.db().pool();
 
     let user = app
         .user_builder("no_csrf_user")
-        .build(&mut db)
+        .build(db)
         .await
         .expect("Failed to create user");
 
@@ -301,18 +301,18 @@ async fn create_token_without_csrf_returns_error() {
 #[tokio::test]
 async fn token_auth_cannot_list_tokens() {
     let app = TestApp::new().await;
-    let mut db = app.db().db_clone();
+    let db = app.db().pool();
 
     let user = app
         .user_builder("token_auth_user")
-        .build(&mut db)
+        .build(db)
         .await
         .expect("Failed to create user");
 
     let (_api_token, plain_token) = app
         .token_builder(user.id, "read-token")
         .action_scopes(vec![ActionScope::Read])
-        .build(&mut db)
+        .build(db)
         .await
         .expect("Failed to create token");
 
@@ -329,18 +329,18 @@ async fn token_auth_cannot_list_tokens() {
 #[tokio::test]
 async fn token_auth_accepts_lowercase_bearer_scheme() {
     let app = TestApp::new().await;
-    let mut db = app.db().db_clone();
+    let db = app.db().pool();
 
     let user = app
         .user_builder("lowercase_bearer_user")
-        .build(&mut db)
+        .build(db)
         .await
         .expect("Failed to create user");
 
     let (_api_token, plain_token) = app
         .token_builder(user.id, "write-token")
         .action_scopes(vec![ActionScope::Create])
-        .build(&mut db)
+        .build(db)
         .await
         .expect("Failed to create token");
 
@@ -364,11 +364,11 @@ async fn token_auth_accepts_lowercase_bearer_scheme() {
 #[tokio::test]
 async fn token_auth_without_required_scope_is_forbidden() {
     let app = TestApp::new().await;
-    let mut db = app.db().db_clone();
+    let db = app.db().pool();
 
     let user = app
         .user_builder("token_auth_user_no_scope")
-        .build(&mut db)
+        .build(db)
         .await
         .expect("Failed to create user");
 
@@ -376,7 +376,7 @@ async fn token_auth_without_required_scope_is_forbidden() {
     let (_api_token, plain_token) = app
         .token_builder(user.id, "create-token")
         .action_scopes(vec![ActionScope::Create])
-        .build(&mut db)
+        .build(db)
         .await
         .expect("Failed to create token");
 
@@ -390,7 +390,7 @@ async fn token_auth_without_required_scope_is_forbidden() {
 #[tokio::test]
 async fn token_auth_for_locked_user_is_forbidden() {
     let app = TestApp::new().await;
-    let mut db = app.db().db_clone();
+    let db = app.db().pool();
 
     let user = app
         .user_builder("locked_token_user")
@@ -402,14 +402,14 @@ async fn token_auth_for_locked_user_is_forbidden() {
                     .unwrap(),
             ),
         )
-        .build(&mut db)
+        .build(db)
         .await
         .expect("Failed to create user");
 
     let (_api_token, plain_token) = app
         .token_builder(user.id, "locked-user-token")
         .action_scopes(vec![ActionScope::Read])
-        .build(&mut db)
+        .build(db)
         .await
         .expect("Failed to create token");
 
@@ -423,19 +423,19 @@ async fn token_auth_for_locked_user_is_forbidden() {
 #[tokio::test]
 async fn token_auth_for_inactive_user_is_forbidden() {
     let app = TestApp::new().await;
-    let mut db = app.db().db_clone();
+    let db = app.db().pool();
 
     let user = app
         .user_builder("inactive_token_user")
         .inactive()
-        .build(&mut db)
+        .build(db)
         .await
         .expect("Failed to create user");
 
     let (_api_token, plain_token) = app
         .token_builder(user.id, "inactive-user-token")
         .action_scopes(vec![ActionScope::Read])
-        .build(&mut db)
+        .build(db)
         .await
         .expect("Failed to create token");
 
@@ -451,13 +451,13 @@ async fn token_auth_for_inactive_user_is_forbidden() {
 #[tokio::test]
 async fn concurrent_create_token_enforces_per_user_cap() {
     let (cookie_user, csrf_token, user_id) = setup_auth_user().await;
-    let mut db = cookie_user.app().db().db_clone();
+    let db = cookie_user.app().db().pool();
 
     for i in 0..499 {
         cookie_user
             .app()
             .token_builder(user_id, &format!("cap-token-{i}"))
-            .build(&mut db)
+            .build(db)
             .await
             .expect("Failed to create token");
     }
@@ -501,19 +501,19 @@ async fn concurrent_create_token_enforces_per_user_cap() {
 #[tokio::test]
 async fn list_tokens_hides_revoked_and_old_expired_tokens() {
     let (cookie_user, _csrf_token, user_id) = setup_auth_user().await;
-    let mut db = cookie_user.app().db().db_clone();
+    let db = cookie_user.app().db().pool();
 
     cookie_user
         .app()
         .token_builder(user_id, "active")
-        .build(&mut db)
+        .build(db)
         .await
         .unwrap();
     cookie_user
         .app()
         .token_builder(user_id, "revoked")
         .revoked(true)
-        .build(&mut db)
+        .build(db)
         .await
         .unwrap();
     let yesterday = jiff::Timestamp::now()
@@ -523,7 +523,7 @@ async fn list_tokens_hides_revoked_and_old_expired_tokens() {
         .app()
         .token_builder(user_id, "expired-recent")
         .expired_at(yesterday)
-        .build(&mut db)
+        .build(db)
         .await
         .unwrap();
     let old = jiff::Timestamp::now()
@@ -533,7 +533,7 @@ async fn list_tokens_hides_revoked_and_old_expired_tokens() {
         .app()
         .token_builder(user_id, "expired-old")
         .expired_at(old)
-        .build(&mut db)
+        .build(db)
         .await
         .unwrap();
 

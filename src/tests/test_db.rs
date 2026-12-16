@@ -8,7 +8,8 @@
 use crate::config::DatabaseConfig;
 use crate::db::Database;
 use secrecy::SecretString;
-use toasty::sql;
+use sqlx::Connection;
+use uuid::Uuid;
 
 const DEFAULT_TEST_DATABASE_URL: &str = "postgresql://postgres:postgres@localhost:5432/postgres";
 
@@ -50,13 +51,17 @@ impl Drop for TestSchema {
                     return;
                 };
                 rt.block_on(async move {
-                    let config = DatabaseConfig {
-                        url: SecretString::from(url),
-                    };
-                    if let Ok(db) = Database::from_config(&config).await {
-                        let _ = sql::statement(format!("DROP SCHEMA IF EXISTS \"{name}\" CASCADE"))
-                            .exec(&mut db.db_clone())
+                    if let Ok(mut conn) = sqlx::PgConnection::connect(&url).await {
+                        // The schema name is generated in `TestDatabase::new`
+                        // from a UUID and contains only ASCII alphanumerics.
+                        if name.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                            let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
+                                "DROP SCHEMA IF EXISTS \"{name}\" CASCADE"
+                            )))
+                            .execute(&mut conn)
                             .await;
+                        }
+                        let _ = conn.close().await;
                     }
                 });
             })
@@ -114,7 +119,7 @@ impl TestDatabase {
             "TEST_DATABASE_URL must use the postgres:// or postgresql:// scheme"
         );
 
-        let name = format!("t{}", uuid::Uuid::new_v4().simple());
+        let name = format!("t{}", Uuid::new_v4().simple());
         let connect_url = url_with_search_path(&url, &name);
 
         Self {
@@ -128,24 +133,26 @@ impl TestDatabase {
         }
     }
 
-    /// Connect to the database and create the schema.
-    ///
-    /// Uses `Db::push_schema` rather than applying the checked-in migration
-    /// files: it builds the current model schema through the connected
-    /// driver inside the test's isolated PostgreSQL schema.
+    /// Connect to the database, create the schema, and apply the same
+    /// embedded migrations used by the production binary.
     pub async fn connect_and_migrate(&self) -> Database {
         let db = Database::from_config(&self.config)
             .await
             .expect("Failed to connect to test database");
 
-        let mut dbc = db.db_clone();
-        sql::statement(format!("CREATE SCHEMA \"{}\"", self.schema.name))
-            .exec(&mut dbc)
+        // The schema name is generated in `new` from a UUID and contains
+        // only ASCII alphanumerics; identifiers cannot be bind parameters.
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "CREATE SCHEMA \"{}\"",
+            self.schema.name
+        )))
+        .execute(db.pool())
+        .await
+        .expect("Failed to create test schema");
+
+        db.migrate()
             .await
-            .expect("Failed to create test schema");
-        dbc.push_schema()
-            .await
-            .expect("Failed to create test database schema");
+            .expect("Failed to migrate test database schema");
 
         db
     }
@@ -156,7 +163,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_url_with_search_path_replaces_existing_options() {
+    fn test_url_with_search_path_preserves_existing_options() {
         let url = url_with_search_path(
             "postgresql://u:p@localhost/db?sslmode=disable&options=-c%20statement_timeout%3D5s",
             "tabc",

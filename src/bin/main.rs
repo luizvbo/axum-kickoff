@@ -2,7 +2,6 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use std::net::SocketAddr;
 use std::sync::Arc;
-use toasty_cli::{Config as ToastyConfig, ToastyCli};
 use tokio::net::TcpListener;
 use tracing::info;
 
@@ -23,19 +22,8 @@ enum Command {
     Server,
     /// Run the background worker
     BackgroundWorker,
-    /// Run database migrations. With no arguments, applies the migrations
-    /// embedded in the binary; extra arguments are passed to the Toasty CLI
-    /// (e.g. `migrate migration generate`), which requires the on-disk
-    /// `Toasty.toml` and migration files.
-    Migrate {
-        #[arg(
-            value_name = "ARGS",
-            trailing_var_arg = true,
-            allow_hyphen_values = true,
-            num_args = 0..
-        )]
-        args: Vec<String>,
-    },
+    /// Apply the migrations embedded in the binary.
+    Migrate,
 }
 
 fn main() -> Result<()> {
@@ -87,9 +75,9 @@ fn main() -> Result<()> {
             let rt = build_runtime(&config)?;
             rt.block_on(run_worker(config))?;
         }
-        Command::Migrate { args } => {
+        Command::Migrate => {
             let rt = tokio::runtime::Runtime::new()?;
-            rt.block_on(run_migrate(args))?;
+            rt.block_on(run_migrate())?;
         }
     }
 
@@ -167,30 +155,12 @@ async fn run_server(config: {{crate_name}}::config::Server) -> Result<()> {
     Ok(())
 }
 
-async fn run_migrate(args: Vec<String>) -> Result<()> {
-    // Load database configuration from environment
+async fn run_migrate() -> Result<()> {
     let db_config = {{crate_name}}::config::DatabaseConfig::from_environment()?;
-
     let database = {{crate_name}}::db::Database::from_config(&db_config).await?;
 
-    // Bare `migrate` applies the migrations embedded in the binary — no
-    // `Toasty.toml` or `migrations/` directory needed on disk. Anything else
-    // (`migrate migration generate`, `migrate drop`, ...) is a dev-time
-    // command that goes through the Toasty CLI and its on-disk files.
-    if args.is_empty() {
-        database.migrate().await?;
-        info!("Migrations applied");
-        return Ok(());
-    }
-
-    let config = ToastyConfig::load()?;
-    // The Toasty CLI expects the first argument to be the binary name, so
-    // prepend a placeholder and pass the remaining arguments through.
-    let args = std::iter::once("toasty".to_string()).chain(args);
-
-    ToastyCli::with_config(database.db_clone(), config)
-        .parse_from(args)
-        .await?;
+    database.migrate().await?;
+    info!("Migrations applied");
 
     Ok(())
 }

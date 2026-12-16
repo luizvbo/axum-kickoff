@@ -70,29 +70,25 @@ test-cov args='':
 # Database Commands
 # ============================================================================
 
-[doc("Generate a new migration based on model changes")]
-migration-generate:
-    cargo run --bin {{project-name}} -- migrate migration generate
+[doc("Create a new empty migration file (requires sqlx-cli)")]
+migration-add name:
+    sqlx migrate add {% raw %}{{name}}{% endraw %}
 
-[doc("Apply pending migrations to the database")]
-migration-apply:
-    cargo run --bin {{project-name}} -- migrate migration apply
+[doc("Apply pending migrations to the database (requires sqlx-cli)")]
+migration-run:
+    sqlx migrate run
 
-[doc("Create a schema snapshot for future migration generation")]
-migration-snapshot:
-    cargo run --bin {{project-name}} -- migrate migration snapshot
+[doc("Revert the last reversible migration (requires sqlx-cli)")]
+migration-revert:
+    sqlx migrate revert
 
-[doc("Drop the last migration file")]
-migration-drop:
-    cargo run --bin {{project-name}} -- migrate migration drop
+[doc("Show applied and pending migrations (requires sqlx-cli)")]
+migration-info:
+    sqlx migrate info
 
-[doc("Reset the database - WARNING: This will delete all data")]
+[doc("Reset the database - WARNING: This will delete all data (requires sqlx-cli)")]
 migration-reset:
-    cargo run --bin {{project-name}} -- migrate migration reset
-
-[doc("Inspect the current database schema as SQL")]
-migration-inspect:
-    cargo run --bin {{project-name}} -- migrate migration inspect
+    sqlx database reset
 
 # ============================================================================
 # Code Quality Commands

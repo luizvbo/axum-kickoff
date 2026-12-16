@@ -4,8 +4,7 @@ use crate::config;
 use crate::db::Database;
 {% if metrics %}#[cfg(feature = "metrics")]
 use crate::metrics::InstanceMetrics;
-{% endif %}use crate::models::BackgroundJob;
-use crate::rate_limiter::RateLimiter;
+{% endif %}use crate::rate_limiter::RateLimiter;
 use crate::storage::Storage;
 use crate::worker::Job;
 use secrecy::ExposeSecret;
@@ -13,6 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use derive_more::Deref;
+use jiff_sqlx::ToSqlx;
 
 /// The `App` struct holds the main components of the application like
 /// the database connection pool and configurations
@@ -101,21 +101,18 @@ impl App {
         priority: i16,
     ) -> anyhow::Result<()> {
         let data = serde_json::to_string(&job)?;
-        let mut db = self.database.db_clone();
+        let now = jiff::Timestamp::now();
 
-        toasty::create!(BackgroundJob {
-            queue: queue.to_string(),
-            job_type: J::NAME.to_string(),
-            data,
-            retries: 0,
-            priority,
-            run_at: jiff::Timestamp::now(),
-            created_at: jiff::Timestamp::now(),
-            locked_until: None,
-            locked_by: None,
-            failed_at: None,
-        })
-        .exec(&mut db)
+        sqlx::query(
+            "INSERT INTO background_jobs (queue, job_type, data, retries, priority, run_at, created_at) VALUES ($1, $2, $3, 0, $4, $5, $6)",
+        )
+        .bind(queue)
+        .bind(J::NAME)
+        .bind(data)
+        .bind(priority)
+        .bind(now.to_sqlx())
+        .bind(now.to_sqlx())
+        .execute(self.database.pool())
         .await?;
 
         Ok(())

@@ -8,7 +8,7 @@ A production-oriented Rust web application starter built on [Axum](https://githu
 ## Features
 
 - **Modern Stack**: Axum 0.8 with Tokio async runtime
-- **Database**: Toasty ORM with PostgreSQL
+- **Database**: SQLx with PostgreSQL
 - **Authentication**: OAuth sign-in (GitHub, Google, Facebook, selectable at generation), session-based auth, and scoped API tokens
 - **Frontend**: Server-side rendering with Askama, HTMX, and Alpine.js
 - **Security**: Comprehensive middleware (security headers, rate limiting, CSRF, etc.)
@@ -25,6 +25,7 @@ A production-oriented Rust web application starter built on [Axum](https://githu
 - Rust (see `rust-toolchain.toml` for pinned version)
 - PostgreSQL running locally or reachable through `DATABASE_URL`/`TEST_DATABASE_URL`
 - [just](https://github.com/casey/just) (for running setup and other commands)
+- [sqlx-cli](https://github.com/launchbadge/sqlx) when authoring migrations (`cargo install sqlx-cli --no-default-features --features postgres,rustls`)
 - Node.js and npm (for vendoring frontend dependencies)
 
 ### Installation
@@ -104,7 +105,7 @@ See [Configuration Documentation](docs/CONFIGURATION.md) for all available optio
 ## Documentation
 
 - **[Getting Started Guide](docs/GETTING_STARTED.md)** - Detailed setup and first steps
-- **[Database Guide](docs/DATABASE.md)** - Toasty ORM usage, migrations, and querying
+- **[Database Guide](docs/DATABASE.md)** - SQLx usage, migrations, and querying
 - **[HTMX + Askama Patterns](docs/HTMX_ASKAMA_PATTERNS.md)** - Frontend patterns with live examples
 - **[How-to Guides](docs/HOW_TO_GUIDES.md)** - Common tasks and patterns
 - **[Architecture](docs/ARCHITECTURE.md)** - System architecture and design decisions
@@ -127,7 +128,7 @@ See [Configuration Documentation](docs/CONFIGURATION.md) for all available optio
 │   ├── bin/           # Binary entry points
 │   ├── controllers/   # HTTP request handlers
 │   ├── middleware/    # Axum middleware
-│   ├── models/        # Database models (Toasty)
+│   ├── models/        # Database models
 │   ├── config/        # Configuration management
 │   ├── util/          # Utility functions
 │   ├── tests/         # Integration test infrastructure
@@ -154,11 +155,11 @@ cargo insta accept
 ### Database Migrations
 
 ```bash
-# Apply pending migrations
-cargo run --bin {{project-name}} -- migrate migration apply
+# Apply pending migrations with sqlx-cli during development
+sqlx migrate run
 
-# Generate a new migration after model changes
-cargo run --bin {{project-name}} -- migrate migration generate
+# Create a new empty migration after schema changes
+sqlx migrate add my_change
 ```
 
 ## Philosophy
@@ -185,5 +186,5 @@ at your option.
 
 - Inspired by the [crates.io](https://github.com/rust-lang/crates.io) backend implementation
 - Built with [Axum](https://github.com/tokio-rs/axum) and [Tokio](https://tokio.rs)
-- Uses [Toasty](https://github.com/stepchowfun/toasty) for database ORM
+- Uses [SQLx](https://github.com/launchbadge/sqlx) for PostgreSQL access
 - Frontend powered by [HTMX](https://htmx.org) and [Alpine.js](https://alpinejs.dev)
